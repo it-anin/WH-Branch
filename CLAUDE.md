@@ -21,6 +21,7 @@ Known Pitfalls) ส่วนรายละเอียดเชิงลึก�
 | `screens/BoxClosedLabel.jsx` | `wms-outbound` |
 | `screens/BranchReceive.jsx` | `wms-receive` |
 | `components/Import*.jsx` + ฟอร์แมตไฟล์ import | `wms-import` |
+| `agent/**` + `components/AgentSyncPanel.jsx` + `agentSyncHelpers.js` + `firestore.rules` | `AGENTS.md` + `wms-import` |
 | `screens/PackerDashboard.jsx` | `wms-dashboard` |
 | `android/**` (Kotlin/Gradle) | `android-native` |
 | `public/characters/**` (sprite พนักงาน) | `packer-avatar-pixellab` |
@@ -185,6 +186,26 @@ export const resolveProfile = (code) => ...             // code → profile obje
 ## File Structure
 
 ```
+AGENTS.md                        # คู่มือโครงสร้างระบบ SQL Sync Agent และกฎสำหรับ AI Agent
+firestore.rules                  # Firestore Rules (ล็อกสิทธิ์เขียน config/agentSync เฉพาะ Agent UID + throttle 15s)
+
+agent/                           # ProMaxx MSSQL Read-Only → Firestore Sync Agent (รันบน Windows LAN — ไม่ถูก bundle ขึ้น Vercel)
+├── package.json                 # dependencies แยก: firebase (^12.12.1), mssql (^11.0.1)
+├── package-lock.json            # lockfile สำหรับ npm ci --omit=dev บนเครื่องคลัง
+├── .env.example                 # แม่แบบตั้งค่า MSSQL (MSMAXX/SQLSERVER) + Firebase Auth Agent
+├── .gitattributes               # คง CRLF ดิบของ *.bat เพื่อ SHA-256 ตรงตอนดาวน์โหลดจาก GitHub
+├── mssql-readonly.mjs           # โหลด .env + ด่านชั้นที่ 2 assertReadOnlySql()
+├── sql-queries.mjs              # SELECT สำหรับ R05.106 / R05.105 / R14.102 (ยืนยันจาก .REP + CSV จริง)
+├── transforms.mjs               # normalize, SHA-256 hash, sharding, parity helpers กับ src/
+├── firestore-writer.mjs         # Firebase Auth Email/Password + modular Firestore adapter + sharded/tx writes
+├── wh-sync-agent.mjs            # Daemon (Realtime + poll 60s, single-flight, named-pipe lock, watchdog) + CLI (--print-sql/--dry-run/--once)
+├── run-wh-agent.bat             # CRLF Task Scheduler launcher (ping -n 11 loop)
+├── วิธีติดตั้ง-agent.md         # คู่มือติดตั้ง, อัปเดตแบบ SHA-256 (ไม่ใช้ git pull) และแก้ปัญหา
+└── tests/agent.test.mjs         # Unit + Read-only guard + Mock Firestore + SQLite SQL logic tests
+
+docs/
+└── mssql-readonly-grants.md     # รายชื่อ 10 ตาราง ProMaxx + CREATE LOGIN/USER/GRANT SELECT (wh_readonly) + fn_my_permissions
+
 android/                         # Android WebView app (Kotlin)
 ├── app/build.gradle             # compileSdk 34, minSdk 26, Play In-App Updates
 ├── app/src/main/
@@ -199,6 +220,7 @@ src/
 ├── firebase.js                  # Firebase config + db export
 ├── branches.js                  # BRANCHES + WAREHOUSE + PROFILES + resolveProfile/getBranch (shared: AndroidApp, BranchReceive, Login)
 ├── units.js                     # lookupFactor, buildBarcodeIndex (ตัวคูณหน่วยฐาน/บาร์โค้ด — ใช้ฝั่งรับสินค้า)
+├── agentSyncHelpers.js          # Helper ของ SQL Sync Agent: shouldSubscribeToAgentSync (quota gate), cooldown 15s, timeout 60s
 ├── data.js                      # generatePOS, matchBarcode
 ├── sound.js                     # playScanSuccess() — เสียง "Success Chime" สังเคราะห์สดด้วย Web Audio API (ไม่ใช้ไฟล์เสียง)
 ├── main.jsx                     # React entry
@@ -206,9 +228,10 @@ src/
 │
 ├── components/
 │   ├── ImportCatalog.jsx        # Upload รายการเบิก (.csv/.xlsx)
-│   ├── ImportBarcodeMap.jsx     # Upload barcode map (.xlsx เท่านั้น — .csv ทำเลข 0 นำหน้าหาย)
-│   ├── ImportCostMap.jsx        # Upload ราคาทุน R05.105 (.csv/.xlsx) — ColB=SKU, ColE=unit, ColF=4(filter), ColH=cost
-│   ├── ImportLotMap.jsx         # Upload LOT (.csv/.xlsx) — ColA=LOT, ColB=SKU, ColF=qty
+│   ├── AgentSyncPanel.jsx       # แผงดึง R05.106/R05.105/R14.102 จาก SQL ผ่าน Agent + ส่วนพับ 📂 อัปโหลดไฟล์สำรอง
+│   ├── ImportBarcodeMap.jsx     # Upload barcode map (.xlsx เท่านั้น — โหมดสำรองใน AgentSyncPanel)
+│   ├── ImportCostMap.jsx        # Upload ราคาทุน R05.105 (.csv/.xlsx — โหมดสำรองใน AgentSyncPanel)
+│   ├── ImportLotMap.jsx         # Upload LOT+EXP R14.102 (.csv/.xlsx — โหมดสำรองใน AgentSyncPanel)
 │   ├── ZoneAssign.jsx           # Modal กำหนดโซน (desktop only) — checkbox table packer × zone
 │   ├── PicklistView.jsx         # Popup 📋 ดูรายการ Picklist (desktop only) — ตารางตามคอลัมน์ไฟล์ + ติ๊กเขียวเมื่อแพ็คปิดลังครบ
 │   ├── Toast.jsx                # Fixed-bottom toast overlay
@@ -232,7 +255,7 @@ src/
 | key | label | screen |
 |---|---|---|
 | `flow` | Dashboard | PackerDashboard |
-| `list` | รายการเบิกสินค้า | BoxList + ImportCatalog + ImportBarcodeMap |
+| `list` | รายการเบิกสินค้า | BoxList + ImportCatalog + AgentSyncPanel (R05.106/R05.105/R14.102 จาก SQL + พับอัปโหลดไฟล์สำรอง) |
 | `scan` | แพ็คกิ้ง | PackScanC เท่านั้น |
 | `closed` | Outbound | BoxClosedLabel |
 | `receive` | 📥 รับสินค้า (สาขา) | BranchReceive |
@@ -272,6 +295,8 @@ export const onAuthReady = (cb) => onAuthStateChanged(auth, (user) => { if (user
 | `config/factorMap` | ตัวคูณหน่วยฐาน | `{ entries: [{key, factor}] }` ← array format (key = `sku__unit`, จาก ColH R05.106) |
 | `config/nameMap` + `config/nameMap_1..N` | ชื่อสินค้าต่อ SKU (**sharded**) | `{ entries: [{key, name}] }` ← key = SKU only, จาก ColF R05.106 (`CF_ITEMNAME`); วัดไฟล์จริง 7,868 SKU = ~555KB (ลง doc เดียวได้ แต่ shard ตั้งแต่แรกเพราะ `config/lotMap` เคยชน 1MB มาแล้ว 2 รอบ) — `NAMEMAP_CHUNK_BUDGET` ~700KB, เพดาน `NAMEMAP_MAX_CHUNKS=5`; **listener gate ด้วย `isAndroidMode` → Android ไม่ subscribe** (ต่างจาก lotMap ที่ทุกเครื่องโหลด) |
 | `config/lotMap` + `config/lotMap_1..N` | LOT + qty + exp (**sharded**) | `{ entries: [{key, lots: [{lot, qty, exp?}]}] }` ← key = SKU only; ทั้งก้อน (มี exp) ~1.3MB เกิน 1MB/doc → แบ่ง chunk ละ ~700KB (`LOTMAP_CHUNK_BUDGET`), `_meta` อยู่ chunk 0 (`lotMap`) รวม `settledBoxIds` (ลังที่ ERP หักแล้วตอนอัปไฟล์ — กันหักซ้ำ ดู Known Pitfalls), เพดาน `LOTMAP_MAX_CHUNKS=10`; listener ใช้ query ช่วง `documentId()` ครอบทุก doc ที่ id ขึ้นต้นด้วย `lotMap` แล้วรวม entries ทุก chunk (doc เดี่ยวเดิม = chunk 0 → backward-compat อัตโนมัติ) |
+| `config/qrProducts` + `config/qrProducts_1..N` | ดัชนีสินค้าสำหรับหน้า QR (**sharded**) | `{ entries: [{key, name, lots}] }` ← จาก R14.102 คลัง `Warehouse`, เขียนพร้อม `lotMap` ใน batch เดียวกัน · subscribe เฉพาะ Desktop warehouse tab `qr` |
+| `config/agentSync` | คำขอและสถานะ SQL Sync Agent | `{ requestId, target, requestedBy, refreshRequestedAt, status, activeStep, lastHandledRequestId, lastCheckedAt, lastError, datasets: { r05106, r05105, r14102 } }` ← เว็บเขียนได้เฉพาะ 4 ฟิลด์คำขอ (throttle 15s ใน `firestore.rules`) · สถานะเขียนได้เฉพาะ Agent UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2` · **subscribe เฉพาะ Desktop warehouse tab `list`** (`shouldSubscribeToAgentSync`) |
 | `history/{docId}` | ประวัติลังที่ clear (7 วัน) | `{ dateKey, label, clearedAt, boxes: [...] }` ← docId = `String(Date.now())` ตอน clear |
 | `config/catalogByPacker` | การแบ่งรายการ | `{ assignments: {[code]: Item[]} }` |
 | `config/receive` | ลังที่รับแล้ว | `{ ids: string[] }` |
@@ -680,6 +705,19 @@ factor + ที่มา · **ลังที่แต่ละคนแพ็�
   - **ข้อยกเว้นเดียว: ลัง `exported` ที่เลขที่เอกสารขึ้นต้น `BKK`** (ปลายทางที่ไม่ได้ใช้ระบบรับสินค้า ไม่มีสาขาให้สแกนรับ) Clear ได้ปกติ — ลังอื่นที่ค้างรับยังห้ามเหมือนเดิม ดู *BoxList — Logic สำคัญ*
   - **กู้ฉุกเฉินถ้ายังหลุดเกิดซ้ำ:** Firestore PITR (Google Cloud Console → Firestore → Disaster recovery) — เก็บเวอร์ชันเก่าไว้ 1 ชม. แม้ไม่ได้เปิด PITR และเปิด PITR ภายใน ~1 ชม. หลังลบก็ยังกู้ได้; `gcloud firestore export --snapshot-time=<UTC เต็มนาที ก่อนกด Clear> --collection-ids=boxes,boxItems,progress,receiveProblems` แล้ว `gcloud firestore import` (**ห้ามใส่ `config`** จะทับ Picklist/แผนที่บาร์โค้ดที่อัปใหม่) — **bucket ต้องอยู่ location เดียวกับฐานข้อมูล** (`asia-southeast3` หรือ multi-region `asia`; ตรวจด้วย `gcloud firestore databases describe --database='(default)' --format='value(locationId)'` — สร้างผิด region export จะ error `INVALID_ARGUMENT` และย้าย region ของ bucket ที่สร้างไปแล้วไม่ได้ ต้องสร้างใหม่) · ตรวจคำสั่งกับเอกสาร Google ก่อนรันจริง · กู้ไม่ทัน: ลัง `exported` ให้สาขารับนอกระบบตามเอกสาร POS, ลัง `closed` แพ็คใหม่
 
+## SQL Sync Agent (ProMaxx MSSQL → Firestore)
+
+> รายละเอียดเชิงลึกทั้งหมด (แผนผังไฟล์, กฎ SQL, Parity, Pitfalls และคำสั่งทดสอบ) อยู่ใน **`AGENTS.md`** · คู่มือติดตั้งเครื่อง Windows อยู่ใน `agent/วิธีติดตั้ง-agent.md` · สิทธิ์ SQL 10 ตารางอยู่ใน `docs/mssql-readonly-grants.md`
+
+- **ขอบเขต:** ดึง 3 รายงานจาก ProMaxx MSSQL (Instance `SQLSERVER`, DB `MSMAXX`) ขึ้น Firestore โดยตรง: **R05.106** (`barcodeMap`/`factorMap`/`nameMap*` + transaction merge เข้า `config/catalog` โดยไม่เปลี่ยน `catalogSig`), **R05.105** (`LEVELNO = 4`, อ่าน `FMLPRICE` → `costMap`) และ **R14.102** (กรอง `WAREHOUSE.NAME = 'Warehouse'` ด้วยคู่คีย์ `(SYSBRANCHID, SYSWAREHOUSEID)` + จด `settledBoxIds` สดจาก `boxes/` → `lotMap*` + `qrProducts*`) · **Picklist ปกติ/เบิกด่วน ยังอัปโหลดไฟล์เดิม**
+- **รูปแบบการทำงาน:** 1 Agent รวม (`agent/wh-sync-agent.mjs`) รันแบบ **On-demand เท่านั้น** (0 SQL query เมื่อไม่มีคนกด) บนเครื่อง Windows ใน LAN (`C:\Users\AninMainPC\Automation\anin-wh-agent\`) ผ่าน Task Scheduler (`run-wh-agent.bat` แบบ CRLF + `ping -n 11` loop, ห้ามติ๊กหยุดหลัง 3 วัน) · มี single-flight queue, named-pipe lock (`\\.\pipe\wh-branch-sync-agent`), watchdog 180s และ log rotation ทุก 200 บรรทัด
+- **การยืนยันตัวตน & สิทธิ์:**
+  - **MSSQL:** บัญชีอ่านอย่างเดียวแยกเฉพาะชื่อ `wh_readonly` (`GRANT SELECT` เฉพาะ 10 ตาราง + ด่านชั้นที่ 2 `assertReadOnlySql()` บังคับขึ้นต้นด้วย `SELECT`)
+  - **Firebase:** ใช้บัญชี Firebase Authentication (Email/Password) เฉพาะของ Agent (UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2`) แทน Service Account JSON เพราะองค์กรเปิด GCP Org Policy `iam.disableServiceAccountKeyCreation` · ล็อกสิทธิ์เขียนสถานะใน `firestore.rules` ให้เฉพาะ UID นี้
+- **UI & Fallback:** หน้าแท็บ **รายการเบิกสินค้า** ใช้ `AgentSyncPanel.jsx` (ปุ่มดึงรวม 3 ชุด + ปุ่มดึงแยกรายชุด, ปลดล็อกให้ดึงก่อนหรือหลังอัป Picklist ได้, บังคับ cooldown 15 วินาทีทั้งฝั่ง UI + Rules + Agent, เตือนเมื่อ Agent ไม่ตอบใน 60 วิ) และเก็บ `ImportBarcodeMap`/`ImportCostMap`/`ImportLotMap` ไว้ในส่วนพับ **📂 อัปโหลดไฟล์สำรอง**
+- **โควตา Firestore:** ฝั่งเว็บ subscribe `config/agentSync` เฉพาะ Desktop `warehouse` แท็บ `list` (`shouldSubscribeToAgentSync`) · ฝั่ง Agent ไม่มี heartbeat write (0 idle writes/วัน, fallback poll 60 วิ) และเทียบ `_meta.sourceHash` บนเอกสารปลายทางจริงเพื่อข้ามการเขียน sharded docs เมื่อข้อมูลไม่เปลี่ยน
+- **อัปเดตเวอร์ชันบนเครื่องหน้างาน:** **ไม่ใช้ `git pull`** — หยุด Task → ดาวน์โหลดไฟล์ที่เปลี่ยนมาวางทับ (ห้ามทับ `.env`) → ตรวจ SHA-256 → `npm ci --omit=dev` (เมื่อ `package*.json` เปลี่ยน) → `--dry-run` → เปิด Task
+
 ## Notes
 - **ไฟล์ตายถูกลบออกแล้ว** (15 ก.ค. 2026): `PackScanA.jsx`, `PackScanB.jsx`, `ExportPOS.jsx`, `FlowDiagram.jsx`, `TweaksPanel.jsx`, `Annotation.jsx` — ไม่มีใคร import, build ผ่านหลังลบ
 - **⚠ `LookupByBoxBarcode.jsx` ยังอยู่ และยัง `import` จริงใน App.jsx** (บรรทัด 8 + JSX block `{(showAll || tab === 'lookup') && ...}`) — **ลบไฟล์เฉยๆ ไม่ได้ build จะพัง** ต้องลบ import + JSX block ด้วย
@@ -687,7 +725,6 @@ factor + ที่มา · **ลังที่แต่ละคนแพ็�
   - ตัดสินใจ (ผู้ใช้): **เก็บไว้ก่อน** ไม่แตะ App.jsx
 - Accent color ตรึงเป็น orange (`#e8692b` / `#f5c9a8`) ใน App.jsx โดยตรง — ไม่มี TweaksPanel หรือ DEFAULT_TWEAKS แล้ว
 - `data.js` ลบ mock data (`sampleLine`, `boxes`) แล้ว (28 ต.ค. 2026) — เหลือเฉพาะ `generatePOS` + `matchBarcode` ที่ใช้จริง
-- ไม่มี TypeScript, ไม่มี test suite
+- ไม่มี TypeScript · มีชุด unit/parity tests ใน `tests/` และ `agent/tests/` (รันด้วย `npm test`)
 - PDA support: **แนะนำ Broadcast Mode** (`com.kte.scan.result`) — ไม่มีปัญหา barcode ต่อกัน ไม่ต้องพึ่ง HID keyboard
-- Firestore Security Rules: `request.auth != null` — Firebase Anonymous Auth enabled (ไม่มีวันหมดอายุ)
-
+- Firestore Security Rules (`firestore.rules`): `request.auth != null` (Firebase Anonymous Auth สำหรับเว็บ/PDA) + กฎเฉพาะ `config/agentSync` ที่อนุญาตเขียนสถานะเฉพาะ Agent UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2` และบังคับ cooldown 15 วินาทีสำหรับคำขอจากเว็บ
