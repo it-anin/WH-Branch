@@ -1,6 +1,6 @@
 import { useState, useEffect, useCallback, useRef, useMemo } from 'react';
-import { collection, doc, setDoc, deleteDoc, deleteField, onSnapshot, writeBatch, runTransaction, query, where, orderBy, documentId, getDocs, addDoc } from 'firebase/firestore';
-import { db } from './firebase.js';
+import { collection, doc, setDoc, deleteDoc, deleteField, onSnapshot, writeBatch, runTransaction, query, where, orderBy, documentId, getDocs, addDoc, serverTimestamp } from 'firebase/firestore';
+import { db, ensureAuthReady } from './firebase.js';
 import { commitWarehouseBoxItems } from './warehouseFirestore.js';
 // สูตร need + ตัวคูณหน่วยฐาน — ตัวเดียวกับที่ PackScanC ใช้จริง (ใช้ใน __wh.audit เพื่อยืนยันเลขบนจอพนักงาน)
 import {
@@ -36,6 +36,14 @@ import {
   summarizeClearBlockers,
 } from './warehouseHelpers.js';
 import { classifyFirestoreError } from './firestoreErrors.js';
+import {
+  AGENT_SYNC_COOLDOWN_MS,
+  AGENT_SYNC_TARGETS,
+  computeCooldownRemainingSec,
+  createSyncRequestId,
+  shouldSubscribeToAgentSync,
+  timestampToMs,
+} from './agentSyncHelpers.js';
 
 import BoxList from './screens/BoxList.jsx';
 import PackScanC from './screens/PackScanC.jsx';
@@ -53,6 +61,7 @@ import ImportCatalog from './components/ImportCatalog.jsx';
 import ImportBarcodeMap from './components/ImportBarcodeMap.jsx';
 import ImportCostMap from './components/ImportCostMap.jsx';
 import ImportLotMap from './components/ImportLotMap.jsx';
+import AgentSyncPanel from './components/AgentSyncPanel.jsx';
 import ZoneAssign from './components/ZoneAssign.jsx';
 import PicklistView from './components/PicklistView.jsx';
 import ClearPicklistDialog from './components/ClearPicklistDialog.jsx';
@@ -1014,18 +1023,95 @@ export default function App() {
     });
   }, [profile?.role, reportFirestoreError, tab]);
 
-  // ── ลำดับอัปโหลด 4 ไฟล์ (Tab: รายการเบิกสินค้า) — Picklist → R05.106 → R05.105 → LOT+EXP
+  const [agentSyncDoc, setAgentSyncDoc] = useState(null);
+  const [pendingAgentRequest, setPendingAgentRequest] = useState(null);
+  const [agentSyncRequesting, setAgentSyncRequesting] = useState(false);
+  const pendingAgentRequestRef = useRef(null);
+  useEffect(() => { pendingAgentRequestRef.current = pendingAgentRequest; }, [pendingAgentRequest]);
+
+  // สถานะ Agent ซิงค์ SQL (R05.106 / R05.105 / R14.102) — subscribe เฉพาะ Desktop คลังที่เปิดแท็บรายการเบิกสินค้า
+  // เพื่อไม่เพิ่ม Firestore reads ให้ Android PDA หรือเครื่องสาขา
+  const agentSyncListenerEnabled = shouldSubscribeToAgentSync({
+    isAndroid: isAndroidMode,
+    role: profile?.role,
+    tab,
+  });
+  useEffect(() => {
+    if (!agentSyncListenerEnabled) {
+      setAgentSyncDoc(null);
+      return undefined;
+    }
+    return onSnapshot(
+      doc(db, 'config', 'agentSync'),
+      snap => {
+        const data = snap.exists() ? snap.data() : null;
+        setAgentSyncDoc(data);
+        const pending = pendingAgentRequestRef.current;
+        if (pending && data && data.lastHandledRequestId === pending.requestId && data.status !== 'running') {
+          setPendingAgentRequest(null);
+          if (data.status === 'error') {
+            showToast(`⚠ ดึงข้อมูลจาก SQL ไม่สำเร็จ: ${data.lastError || 'ดูรายละเอียดในแผงสถานะ'}`, 'error');
+          } else {
+            showToast('ดึงข้อมูลจาก SQL เสร็จเรียบร้อย ✓', 'success');
+          }
+        }
+      },
+      err => reportFirestoreError(err, { source: 'agentSync', critical: false }),
+    );
+  }, [agentSyncListenerEnabled, reportFirestoreError, showToast]);
+
+  const handleRequestAgentSync = useCallback(async (target = 'all') => {
+    const safeTarget = AGENT_SYNC_TARGETS.includes(target) ? target : 'all';
+    if (agentSyncRequesting) return false;
+
+    const nowMs = Date.now();
+    const lastRequestedMs = Math.max(
+      timestampToMs(agentSyncDoc?.refreshRequestedAt),
+      Number(pendingAgentRequestRef.current?.sentAtMs || 0),
+    );
+    const waitSec = computeCooldownRemainingSec(lastRequestedMs, nowMs, AGENT_SYNC_COOLDOWN_MS);
+    if (waitSec > 0) {
+      showToast(`กรุณารออีก ${waitSec} วินาทีก่อนส่งคำขอดึงข้อมูลซ้ำ`, 'warn');
+      return false;
+    }
+
+    const requestId = createSyncRequestId(nowMs);
+    setAgentSyncRequesting(true);
+    try {
+      await ensureAuthReady();
+      await setDoc(doc(db, 'config', 'agentSync'), {
+        requestId,
+        target: safeTarget,
+        requestedBy: profile?.code || 'WAREHOUSE',
+        refreshRequestedAt: serverTimestamp(),
+      }, { merge: true });
+      setPendingAgentRequest({ requestId, target: safeTarget, sentAtMs: nowMs });
+      showToast(
+        safeTarget === 'all'
+          ? 'ส่งคำขอดึงข้อมูลทั้ง 3 ชุดไปยัง Agent แล้ว…'
+          : `ส่งคำขอดึง ${safeTarget.toUpperCase()} ไปยัง Agent แล้ว…`,
+      );
+      return true;
+    } catch (err) {
+      if (err?.code === 'permission-denied') {
+        showToast('⚠ ส่งคำขอไม่ได้ — อาจอยู่ในช่วง cooldown 15 วินาที หรือยังไม่ได้ตั้ง Firestore Rules ของ config/agentSync', 'warn');
+      } else {
+        reportFirestoreError(err, { source: 'agentSync-request', critical: false });
+        showToast(`⚠ ส่งคำขอไปที่ Agent ไม่สำเร็จ: ${err?.code || err?.message || 'unknown'}`, 'error');
+      }
+      return false;
+    } finally {
+      setAgentSyncRequesting(false);
+    }
+  }, [agentSyncDoc?.refreshRequestedAt, agentSyncRequesting, profile?.code, reportFirestoreError, showToast]);
+
+  // ── สถานะความพร้อมของข้อมูล (Tab: รายการเบิกสินค้า)
   // ⚠ ต้องอยู่ "หลัง" useState ของ catalog/barcodeMap/costMap เสมอ — const อยู่ใน temporal dead zone
   // ถ้าย้ายบล็อกนี้ขึ้นไปก่อนบรรทัดประกาศ จะได้ ReferenceError ตอนรัน = แอปขาวทั้งจอ (build ไม่จับให้)
-  // ปุ่มที่ยังไม่ถึงคิวถูก disable. เช็คจาก "มีข้อมูลจริงหรือยัง" ไม่ใช่ _meta เพราะ meta อาจว่างได้
-  // ในข้อมูลเก่าที่ import ไว้ก่อนจะมี field _meta ทั้งที่ข้อมูลมาครบแล้ว
-  // เหตุผลเชิงข้อมูล (ไม่ใช่แค่ UX): LOT+EXP ต้องมาหลัง R05.106 เพราะ ImportLotMap เอา factorMap
-  // ไปคูณแปลง qty เป็นหน่วยฐานตั้งแต่ตอน import — ถ้า factorMap ยังว่างจะได้ factor=1 ทุกแถว
-  // แล้วสต็อกผิดทั้งก้อนแบบเงียบๆ (ดู skill wms-import)
-  // หมายเหตุ: ครบทั้ง 4 แล้วปุ่มปลดล็อกหมด — re-import ไฟล์ใดไฟล์เดียวได้ตามปกติ ไม่ต้องไล่ใหม่ทั้งชุด
-  const hasCatalog    = catalog.length > 0;
+  // เช็คจาก "มีข้อมูลจริงหรือยัง" ไม่ใช่ _meta เพราะข้อมูลเก่าที่ import ไว้ก่อนจะมี _meta อาจมีข้อมูลครบแต่ meta ว่าง
+  // เหตุผลเชิงข้อมูลสำหรับโหมดอัปโหลดไฟล์สำรอง: ImportLotMap ต้องมี factorMap จาก R05.106 ก่อนเสมอ
+  // ไม่งั้น qty ทุกแถวจะได้ factor=1 แบบเงียบ ๆ (ดู skill wms-import)
   const hasBarcodeMap = Object.keys(barcodeMap).length > 0;
-  const hasCostMap    = Object.keys(costMap).length > 0;
 
   // debug helper — พิมพ์ใน console: __wh.sku('708422') | __wh.info()
   useEffect(() => {
@@ -1551,9 +1637,9 @@ export default function App() {
           <>
             <div className="screen-label">
               <span className="num">01</span> Box List
-              <span className="desc">— อัปโหลดไฟล์เรียงตามลำดับ</span>
+              <span className="desc">— อัปโหลด Picklist และดึงข้อมูลรายงาน ERP จาก SQL ผ่าน Agent</span>
             </div>
-            <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 6 }}>
+            <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
               <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
                 <ImportCatalog
                   catalog={catalog}
@@ -1655,27 +1741,45 @@ export default function App() {
                   </button>
                 </div>
               </div>
-              <ImportBarcodeMap
-                matchCount={Object.keys(barcodeMap).length}
-                meta={barcodeMapMeta}
-                onImport={handleBarcodeMapImport}
-                locked={!hasCatalog || catalogImporting}
-                lockedHint={catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : 'อัปโหลดไฟล์ Picklist ก่อน'}
-              />
-              <ImportCostMap
-                matchCount={Object.keys(costMap).length}
-                meta={costMapMeta}
-                onImport={handleCostMapImport}
-                locked={!hasBarcodeMap || catalogImporting}
-                lockedHint={catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : 'อัปโหลดไฟล์ R05.106 ก่อน'}
-              />
-              <ImportLotMap
-                matchCount={Object.keys(lotMap).length}
-                meta={lotMapMeta}
-                onImport={handleLotMapImport}
-                factorMap={factorMap}
-                locked={!hasCostMap || catalogImporting}
-                lockedHint={catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : 'อัปโหลดไฟล์ R05.105 ก่อน'}
+              <AgentSyncPanel
+                syncDoc={agentSyncDoc}
+                pendingRequest={pendingAgentRequest}
+                requesting={agentSyncRequesting}
+                onRequestSync={handleRequestAgentSync}
+                metas={{ r05106: barcodeMapMeta, r05105: costMapMeta, r14102: lotMapMeta }}
+                counts={{
+                  r05106: Object.keys(barcodeMap).length,
+                  r05105: Object.keys(costMap).length,
+                  r14102: Object.keys(lotMap).length,
+                }}
+                disabled={catalogImporting}
+                disabledHint={catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : ''}
+                fallbackChildren={(
+                  <>
+                    <ImportBarcodeMap
+                      matchCount={Object.keys(barcodeMap).length}
+                      meta={barcodeMapMeta}
+                      onImport={handleBarcodeMapImport}
+                      locked={catalogImporting}
+                      lockedHint="กำลังบันทึก Picklist กรุณารอ"
+                    />
+                    <ImportCostMap
+                      matchCount={Object.keys(costMap).length}
+                      meta={costMapMeta}
+                      onImport={handleCostMapImport}
+                      locked={catalogImporting}
+                      lockedHint="กำลังบันทึก Picklist กรุณารอ"
+                    />
+                    <ImportLotMap
+                      matchCount={Object.keys(lotMap).length}
+                      meta={lotMapMeta}
+                      onImport={handleLotMapImport}
+                      factorMap={factorMap}
+                      locked={!hasBarcodeMap || catalogImporting}
+                      lockedHint={catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : 'ต้องมีข้อมูล R05.106 (factorMap) ก่อนอัปโหลด LOT'}
+                    />
+                  </>
+                )}
               />
             </div>
             <BoxList {...screenProps} />

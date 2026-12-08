@@ -1,0 +1,47 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // บัญชี Firebase Authentication เฉพาะของ WH-Branch SQL Sync Agent
+    function isAgent() {
+      return request.auth != null && request.auth.uid == 'jn9ljbvVjXT81T2LX4DPGGnRf5m2';
+    }
+
+    // เอกสารควบคุมการขอซิงค์ SQL จาก Agent (config/agentSync)
+    // - ฝั่ง Agent (UID เฉพาะด้านบน) เขียนอัปเดต status / activeStep / datasets / lastError ได้เต็มสิทธิ์
+    // - ฝั่งเว็บ (Anonymous Auth) อ่านได้ และเขียนได้เฉพาะฟิลด์คำขอ (requestId, target, requestedBy, refreshRequestedAt)
+    //   พร้อมบังคับ refreshRequestedAt == request.time และ cooldown 15 วินาทีที่ฝั่งเซิร์ฟเวอร์ (DB clock)
+    match /config/agentSync {
+      allow read: if request.auth != null;
+      allow create, update: if isAgent();
+      allow create: if request.auth != null
+        && request.resource.data.keys().hasOnly(['requestId', 'target', 'requestedBy', 'refreshRequestedAt'])
+        && request.resource.data.requestId is string
+        && request.resource.data.requestId.size() > 0
+        && request.resource.data.requestId.size() <= 120
+        && request.resource.data.target in ['all', 'r05106', 'r05105', 'r14102']
+        && request.resource.data.requestedBy is string
+        && request.resource.data.refreshRequestedAt == request.time;
+      allow update: if request.auth != null
+        && request.resource.data.diff(resource.data).affectedKeys()
+             .hasOnly(['requestId', 'target', 'requestedBy', 'refreshRequestedAt'])
+        && request.resource.data.requestId is string
+        && request.resource.data.requestId.size() > 0
+        && request.resource.data.requestId.size() <= 120
+        && request.resource.data.target in ['all', 'r05106', 'r05105', 'r14102']
+        && request.resource.data.requestedBy is string
+        && request.resource.data.refreshRequestedAt == request.time
+        && (
+          !('refreshRequestedAt' in resource.data)
+          || resource.data.refreshRequestedAt == null
+          || request.time > resource.data.refreshRequestedAt + duration.value(15, 's')
+        );
+      allow delete: if false;
+    }
+
+    // เอกสารอื่นทั้งหมดของ WH-Branch ยังคงสิทธิ์เดิม (request.auth != null)
+    // เพื่อให้หน้าแพ็ค/รับสินค้า, Agent และโหมด "อัปโหลดไฟล์สำรอง" ในหน้ารายการเบิกสินค้าทำงานได้ตามปกติ
+    match /{document=**} {
+      allow read, write: if request.auth != null;
+    }
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "wh-branch-sql-agent",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Read-only ProMaxx MSSQL to Firebase Firestore sync agent for WH-Branch (R05.106, R05.105, R14.102)",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "start": "node wh-sync-agent.mjs",
+    "print-sql": "node wh-sync-agent.mjs --print-sql",
+    "dry-run": "node wh-sync-agent.mjs --dry-run",
+    "once": "node wh-sync-agent.mjs --once",
+    "test": "node --test tests/*.test.mjs"
+  },
+  "dependencies": {
+    "firebase": "^12.12.1",
+    "mssql": "^11.0.1"
+  }
+}

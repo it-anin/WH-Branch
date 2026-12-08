@@ -5,3 +5,5 @@ dist
 *.log
 .env
 .env.local
+*service-account*.json
+*firebase-adminsdk*.json

@@ -158,3 +158,13 @@ description: Use when touching import components src/components/Import*.jsx (Imp
 
 ---
 
+## SQL Sync Agent (R05.106 / R05.105 / R14.102)
+
+- **ขอบเขต:** ดึง 3 รายงานจาก ProMaxx MSSQL (`R05.106`, `R05.105`, `R14.102`) ขึ้น Firestore โดยตรงผ่าน `agent/wh-sync-agent.mjs` (ล็อกอินด้วยบัญชี Firebase Auth เฉพาะของ Agent UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2` ไม่ต้องใช้ Service Account JSON) ส่วน Picklist ปกติและเบิกด่วนยังอัปโหลดไฟล์ผ่าน `ImportCatalog` เหมือนเดิม
+- **UI (`src/components/AgentSyncPanel.jsx` + `src/agentSyncHelpers.js`):**
+  - แสดงปุ่มหลัก **ดึงข้อมูลทั้งหมดจาก SQL (R05.106 → R05.105 → R14.102)** และปุ่มดึงแยกรายชุด (ปลดล็อกให้ดึงก่อนหรือหลังอัป Picklist ก็ได้)
+  - ปุ่มอัปโหลดไฟล์เดิมทั้ง 3 ตัว (`ImportBarcodeMap`, `ImportCostMap`, `ImportLotMap`) เก็บไว้ในส่วนพับ **📂 อัปโหลดไฟล์สำรอง** เผื่อ Agent หรือ LAN ขัดข้อง (`ImportLotMap` ยังล็อกจนกว่าจะมีข้อมูล `R05.106` / `factorMap`)
+- **เอกสารควบคุม & โควตา Firestore:** `config/agentSync` — ฝั่งเว็บ subscribe **เฉพาะ Desktop role `warehouse` ขณะอยู่แท็บ `list`** (`shouldSubscribeToAgentSync`) เท่านั้น เพื่อไม่เพิ่ม reads ให้ Android PDA หรือสาขา
+- **Throttle & Rules (`firestore.rules`):** บังคับ cooldown 15 วินาทีทั้งฝั่ง UI, Firestore Rules (`request.time > resource.data.refreshRequestedAt + duration.value(15, 's')`) และฝั่ง Agent · client เขียนได้เฉพาะฟิลด์คำขอ (`requestId`, `target`, `requestedBy`, `refreshRequestedAt`)
+- **Hash & Data Parity:** เก็บ `_meta.sourceHash` บนเอกสารปลายทางจริง (`barcodeMap`, `costMap`, `lotMap`) → ถ้าข้อมูลเหมือนเดิมข้ามการเขียน sharded docs; ถ้ากด `clearFirestore` หรืออัปโหลดไฟล์สำรองด้วยมือ `_meta.sourceHash` จะหายไป รอบ SQL ถัดไปจะเขียนใหม่อัตโนมัติ · `R05.106` merge barcode เข้า `config/catalog` แบบ transaction โดยไม่เปลี่ยน `catalogSig` · `R14.102` กรองเฉพาะคลังกลาง (`Warehouse`) ด้วยคู่คีย์ `(SYSBRANCHID, SYSWAREHOUSEID)` และจด `settledBoxIds` สดจาก `boxes/`
+- **สิทธิ์ MSSQL และคู่มือติดตั้ง:** ดู `docs/mssql-readonly-grants.md` (10 ตาราง READ-ONLY) และ `agent/วิธีติดตั้ง-agent.md`
