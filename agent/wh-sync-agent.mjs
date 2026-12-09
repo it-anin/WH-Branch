@@ -228,25 +228,27 @@ export async function executeSyncTarget({
 }) {
   let factorMap = {};
   let hasExistingFactorMap = false;
-
-  if (target === 'r14102' && !dryRun && db) {
-    factorMap = await readFactorMapFromFirestore(db);
-    hasExistingFactorMap = Object.keys(factorMap).length > 0;
-  }
-
-  const steps = resolveExecutionPlan(target, {
-    hasExistingFactorMap: dryRun && target === 'r14102' ? false : hasExistingFactorMap,
-  });
-
-  if (!dryRun && db && FieldValue) {
-    await markSyncRunning(db, FieldValue, { requestId, target, step: steps[0] });
-  }
-
+  let steps = [];
   let currentStep = null;
   let anyChanged = false;
   const results = {};
 
+  // ทุกอย่างที่อาจล้ม (รวมการอ่าน factorMap และ markSyncRunning ก่อนเริ่มขั้นแรก) ต้องอยู่ใน try
+  // ไม่งั้น error จะไม่ถูกเขียนกลับ config/agentSync → หน้าเว็บค้าง "รอ Agent" แล้วขึ้น "Agent ไม่ตอบสนอง" ทั้งที่ Agent ยังทำงานอยู่
   try {
+    if (target === 'r14102' && !dryRun && db) {
+      factorMap = await readFactorMapFromFirestore(db);
+      hasExistingFactorMap = Object.keys(factorMap).length > 0;
+    }
+
+    steps = resolveExecutionPlan(target, {
+      hasExistingFactorMap: dryRun && target === 'r14102' ? false : hasExistingFactorMap,
+    });
+
+    if (!dryRun && db && FieldValue) {
+      await markSyncRunning(db, FieldValue, { requestId, target, step: steps[0] });
+    }
+
     for (const step of steps) {
       currentStep = step;
       if (!dryRun && db) await markSyncStep(db, { step });
@@ -353,13 +355,130 @@ export function shouldHandleSyncRequest(docData, { lastSeenRequestId, lastHandle
   }
   const target = VALID_TARGETS.includes(docData.target) ? docData.target : 'all';
   if (lastRunAtMs > 0 && nowMs - lastRunAtMs < cooldownMs) {
-    return { handle: false, reason: 'cooldown' };
+    // retryInMs = อีกกี่ ms cooldown จะหมด — ให้ watchSyncRequests นัดตรวจใหม่ตรงเวลานั้น
+    return { handle: false, reason: 'cooldown', retryInMs: cooldownMs - (nowMs - lastRunAtMs) };
   }
   return {
     handle: true,
     requestId: reqId,
     target,
     requestedAtMs: timestampToMs(docData.refreshRequestedAt),
+  };
+}
+
+// ── ฟังคำขอซิงค์จาก config/agentSync (Realtime + fallback poll) แล้วส่งต่อให้ runner ──
+// แยกออกจาก runDaemon เพื่อให้ทดสอบได้ด้วย docRef ปลอม (ไม่ต้องต่อ Firestore/MSSQL จริง)
+// - docRef: { onSnapshot(onNext, onError) → unsubscribe, get() → snapshot }
+// - getRunState(): สถานะที่ runner เป็นเจ้าของ { lastHandledRequestId, lastRunAtMs }
+export function watchSyncRequests({
+  docRef,
+  onRequest,
+  getRunState,
+  initialSeenRequestId = null,
+  cooldownMs,
+  pollMs,
+  resubscribeDelayMs = 10_000,
+  maxResubscribeDelayMs = 300_000,
+  onListenerError = async () => {},
+  onActivity = () => {},
+}) {
+  let lastSeenRequestId = initialSeenRequestId;
+  let stopped = false;
+  let unsubscribe = () => {};
+  let resubscribePending = false;
+  let resubscribeTimer = null;
+  let failedInARow = 0;
+
+  let latestSnap = null;
+  let cooldownTimer = null;
+
+  // snapshot ใหม่จาก Firestore (realtime/poll) — นับเป็นสัญญาณว่ายังเชื่อมต่ออยู่ (watchdog)
+  function inspect(snap, source) {
+    if (stopped) return;
+    onActivity();
+    latestSnap = snap;
+    evaluate(source);
+  }
+
+  function evaluate(source) {
+    if (stopped || !latestSnap?.exists) return;
+    const { lastHandledRequestId, lastRunAtMs } = getRunState();
+    const decision = shouldHandleSyncRequest(latestSnap.data() || {}, {
+      lastSeenRequestId,
+      lastHandledRequestId,
+      lastRunAtMs,
+      cooldownMs,
+    });
+    if (decision.reason === 'cooldown') {
+      // คำขอมาระหว่าง cooldown → นัดตรวจใหม่ตอน cooldown หมด (นัดเดียวพอ เพราะตอนนั้นอ่าน snapshot ล่าสุด)
+      // เดิมทิ้งไว้ให้ poll รอบถัดไป (สูงสุด 60 วิ) ทั้งที่เว็บ/Rules ปล่อยให้ส่งได้ตั้งแต่วินาทีที่ 15
+      // → เว็บรอครบ 60 วิแล้วขึ้น "Agent ไม่ตอบ" ทั้งที่ Agent ปกติดี
+      if (!cooldownTimer) {
+        cooldownTimer = setTimeout(() => {
+          cooldownTimer = null;
+          evaluate(`${source}+cooldown`);
+        }, decision.retryInMs);
+      }
+      return;
+    }
+    if (!decision.handle) return;
+    lastSeenRequestId = decision.requestId;
+    onRequest({ target: decision.target, requestId: decision.requestId, reason: source });
+  }
+
+  // 1) ฟัง Realtime บนเอกสารสถานะเดียว (config/agentSync)
+  //    Firestore "ยกเลิก listener ถาวร" เมื่อเกิด error (เช่น permission-denied ตอน token มีปัญหา,
+  //    resource-exhausted ตอนโควตาหมด) และไม่ต่อให้เอง → ถ้าไม่เปิดใหม่ Agent จะเหลือแค่ poll ทุก 60 วิ
+  //    ซึ่งเท่ากับเวลาที่เว็บรอพอดี → ผู้ใช้เห็น "Agent ไม่ตอบ" แทบทุกครั้งที่กด
+  function subscribe() {
+    if (stopped) return;
+    try {
+      unsubscribe = docRef.onSnapshot(
+        snap => { failedInARow = 0; inspect(snap, 'realtime'); },
+        err => handleListenerFailure(err),
+      );
+    } catch (err) {
+      handleListenerFailure(err);
+    }
+  }
+
+  async function handleListenerFailure(err) {
+    if (stopped || resubscribePending) return;
+    resubscribePending = true;
+    // พังต่อเนื่อง → รอห่างขึ้นเรื่อย ๆ (10 → 20 → 40 วิ … สูงสุด 5 นาที) กัน log ท่วมและล็อกอินถี่เกิน
+    const retryInMs = Math.min(resubscribeDelayMs * 2 ** failedInARow, maxResubscribeDelayMs);
+    failedInARow += 1;
+    // ให้ onListenerError (ล็อกอินใหม่) ทำเสร็จก่อนค่อยนับเวลาเปิดใหม่ — เปิดก่อนล็อกอินเสร็จจะพังซ้ำ
+    try { await onListenerError(err, 'realtime', { retryInMs }); } catch {}
+    if (stopped) return;
+    resubscribeTimer = setTimeout(() => {
+      resubscribeTimer = null;
+      resubscribePending = false;
+      subscribe();
+    }, retryInMs);
+  }
+
+  subscribe();
+
+  // 2) Fallback poll เฉพาะแถวสถานะทุก REQUEST_POLL_MS (60s ค่าเริ่มต้น) — ไม่แตะ SQL ถ้าไม่มีคำขอ
+  const pollTimer = setInterval(async () => {
+    if (stopped) return;
+    try {
+      inspect(await docRef.get(), 'poll');
+    } catch (err) {
+      // callback ของ setInterval ห้าม reject — unhandled rejection ทำให้ Node.js ปิด process ทันที
+      try { await onListenerError(err, 'poll'); } catch {}
+    }
+  }, pollMs);
+
+  return {
+    stop() {
+      stopped = true;
+      clearInterval(pollTimer);
+      clearTimeout(resubscribeTimer);
+      clearTimeout(cooldownTimer);
+      try { unsubscribe(); } catch {}
+    },
   };
 }
 
@@ -414,57 +533,28 @@ async function runDaemon(config, log) {
     }
   });
 
-  function inspectSnapshot(snap, source) {
-    lastHealthyAt = Date.now();
-    if (!snap?.exists) return;
-    const data = snap.data() || {};
-    const decision = shouldHandleSyncRequest(data, {
-      lastSeenRequestId,
-      lastHandledRequestId,
-      lastRunAtMs,
-      cooldownMs: config.syncCooldownMs,
-    });
-    if (!decision.handle) return;
-
-    lastSeenRequestId = decision.requestId;
-    log('INFO', `รับคำขอซิงค์ [${source}] requestId=${decision.requestId} target=${decision.target}`);
-    runner.request({
-      target: decision.target,
-      requestId: decision.requestId,
-      reason: source,
-    });
-  }
-
-  // 1) ฟัง Realtime บนเอกสารสถานะเดียว (config/agentSync)
-  const unsub = syncDocRef.onSnapshot(
-    (snap) => inspectSnapshot(snap, 'realtime'),
-    async (err) => {
+  const watcher = watchSyncRequests({
+    docRef: syncDocRef,
+    initialSeenRequestId: lastSeenRequestId,
+    cooldownMs: config.syncCooldownMs,
+    pollMs: config.requestPollMs,
+    getRunState: () => ({ lastHandledRequestId, lastRunAtMs }),
+    onActivity: () => { lastHealthyAt = Date.now(); },
+    onRequest: (job) => {
+      log('INFO', `รับคำขอซิงค์ [${job.reason}] requestId=${job.requestId} target=${job.target}`);
+      runner.request(job);
+    },
+    onListenerError: async (err, source, { retryInMs } = {}) => {
       const code = String(err?.code || '');
-      log('WARN', `Firestore onSnapshot ขัดข้อง: ${code || err?.message || err}`);
+      const retryNote = retryInMs ? ` — จะเปิด Realtime ใหม่ใน ${Math.round(retryInMs / 1000)} วินาที` : '';
+      log('WARN', `อ่าน config/agentSync ไม่สำเร็จ [${source}]: ${code || err?.message || err}${retryNote}`);
       if (code === 'permission-denied' || code === 'unauthenticated') {
         await fb.reauthenticate().catch(authErr => {
           log('WARN', `ล็อกอิน Firebase Auth ใหม่ไม่สำเร็จ: ${authErr?.code || authErr?.message || authErr}`);
         });
       }
     },
-  );
-
-  // 2) Fallback poll เฉพาะแถวสถานะทุก REQUEST_POLL_MS (60s ค่าเริ่มต้น) — ไม่แตะ SQL ถ้าไม่มีคำขอ
-  const pollTimer = setInterval(async () => {
-    if (shuttingDown) return;
-    try {
-      const snap = await syncDocRef.get();
-      inspectSnapshot(snap, 'poll');
-    } catch (err) {
-      const code = String(err?.code || '');
-      log('WARN', `Fallback poll อ่าน config/agentSync ไม่สำเร็จ: ${code || err?.message || err}`);
-      if (code === 'permission-denied' || code === 'unauthenticated') {
-        await fb.reauthenticate().catch(authErr => {
-          log('WARN', `ล็อกอิน Firebase Auth ใหม่ไม่สำเร็จ: ${authErr?.code || authErr?.message || authErr}`);
-        });
-      }
-    }
-  }, config.requestPollMs);
+  });
 
   // 3) Watchdog: ถ้าเชื่อมต่อ Firestore ไม่ได้นานเกิน WATCHDOG_MS ให้ออกเพื่อให้ launcher .bat เปิดใหม่
   const watchdogTimer = setInterval(async () => {
@@ -480,9 +570,8 @@ async function runDaemon(config, log) {
     if (shuttingDown) return;
     shuttingDown = true;
     log('INFO', 'กำลังปิด Agent อย่างสุภาพ...');
-    clearInterval(pollTimer);
+    watcher.stop();
     clearInterval(watchdogTimer);
-    try { unsub(); } catch {}
     try { await fb.close(); } catch {}
     try { await mssqlConn.pool.close(); } catch {}
     try { await lock.close(); } catch {}

@@ -5,7 +5,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-import { assertReadOnlySql, loadAgentConfig, loadMssqlConfig, parseEnvContent } from '../mssql-readonly.mjs';
+import { assertReadOnlySql, loadAgentConfig, loadMssqlConfig, parseEnvContent, runReadOnlyQuery } from '../mssql-readonly.mjs';
 import { buildAllPrintSql, buildR05105Sql, buildR05106Sql, buildR14102Sql } from '../sql-queries.mjs';
 import {
   applyBarcodeMapToCatalog,
@@ -25,9 +25,11 @@ import {
 } from '../firestore-writer.mjs';
 import {
   createSyncRunner,
+  executeSyncTarget,
   parseCliArgs,
   resolveExecutionPlan,
   shouldHandleSyncRequest,
+  watchSyncRequests,
 } from '../wh-sync-agent.mjs';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -158,6 +160,100 @@ test('assertReadOnlySql blocks write statements, DDL, multi-statements, and comm
   ];
   for (const sql of dangerous) {
     assert.throws(() => assertReadOnlySql(sql), `should reject: ${sql}`);
+  }
+});
+
+test('assertReadOnlySql: comment markers inside string literals cannot hide a write statement', () => {
+  // '--' / '/* */' ที่อยู่ในเครื่องหมายคำพูดไม่ใช่คอมเมนต์ใน T-SQL — คำสั่งที่ตามมาถูกรันจริงบน server
+  const hidden = [
+    "SELECT '--' AS x; DELETE FROM ITEMS",
+    "SELECT '--' AS x DELETE FROM ITEMS",
+    "SELECT '/*' AS a; DELETE FROM ITEMS; SELECT '*/' AS b",
+  ];
+  for (const sql of hidden) {
+    assert.throws(() => assertReadOnlySql(sql), `should reject: ${sql}`);
+  }
+});
+
+test('assertReadOnlySql: a write keyword glued to a number cannot slip past the guard', () => {
+  // SQL Server แยก "1DELETE" เป็นเลข 1 ตามด้วยคำสั่ง DELETE (ไม่ต้องมีช่องว่าง) — แต่ \b ของ regex มองว่าไม่มีขอบคำ
+  const glued = [
+    'SELECT 1DELETE FROM ITEMS',
+    'SELECT 1 WHERE 1=1UPDATE ITEMS SET ITEMNAME = N\'x\'',
+  ];
+  for (const sql of glued) {
+    assert.throws(() => assertReadOnlySql(sql), `should reject: ${sql}`);
+  }
+});
+
+// fake การเชื่อมต่อ MSSQL (ขอบระบบ) — จดทุกข้อความ SQL ที่ไปถึงฐานข้อมูลจริง
+function createRecordingMssqlConnection() {
+  const sent = [];
+  const pool = {
+    request() {
+      const inputs = {};
+      return {
+        input(name, type, value) { inputs[name] = { type, value }; },
+        async query(text) {
+          sent.push({ text, inputs });
+          return { recordset: [] };
+        },
+      };
+    },
+  };
+  return { conn: { pool, sql: { Int: 'Int', NVarChar: 'NVarChar' } }, sent };
+}
+
+test('runReadOnlyQuery refuses any SQL other than the ProMaxx report SELECTs, before it reaches MSSQL', async () => {
+  const { conn, sent } = createRecordingMssqlConnection();
+  const notAReport = [
+    'SELECT ITEMID, ITEMNAME FROM ITEMS',
+    buildR05105Sql().sql.replace('LEVELNO = 4', 'LEVELNO = 1'), // รายงานที่ถูกแก้ไขแม้แต่จุดเดียว
+  ];
+  for (const text of notAReport) {
+    await assert.rejects(() => runReadOnlyQuery(conn, text), `should refuse: ${text.slice(0, 60)}`);
+  }
+  assert.deepEqual(sent, []);
+});
+
+test('runReadOnlyQuery sends the three report SELECTs with their parameters bound', async () => {
+  const { conn, sent } = createRecordingMssqlConnection();
+  const reports = [
+    buildR05106Sql(),
+    buildR05105Sql(),
+    buildR14102Sql({ warehouseName: 'Warehouse' }),
+    buildR14102Sql({ warehouseName: 'Warehouse', sysBranchId: 0 }),
+  ];
+  for (const q of reports) {
+    await runReadOnlyQuery(conn, q.sql, { params: q.params });
+  }
+  assert.deepEqual(sent.map(s => s.text), reports.map(q => q.sql));
+  assert.deepEqual(sent[3].inputs, {
+    warehouseName: { type: 'NVarChar', value: 'Warehouse' },
+    sysBranchId: { type: 'Int', value: 0 },
+  });
+});
+
+test('runReadOnlyQuery accepts the R14.102 SELECT for every R14_WAREHOUSE_NAME / R14_SYSBRANCHID setting', async () => {
+  // allowlist เทียบข้อความ SQL ทุกตัวอักษร — ค่าที่ตั้งใน .env ต้องเป็นพารามิเตอร์เสมอ ไม่งั้น R14.102 จะถูกบล็อกบนเครื่องจริง
+  const settings = [
+    {},
+    { R14_SYSBRANCHID: '' },
+    { R14_SYSBRANCHID: '0' },
+    { R14_SYSBRANCHID: '17', R14_WAREHOUSE_NAME: "คลังกลาง O'Neil" },
+  ];
+  for (const extra of settings) {
+    const cfg = loadAgentConfig({
+      agentDir: '/tmp/nonexistent-wh-agent-dir',
+      baseEnv: { MSSQL_SERVER: '127.0.0.1', MSSQL_DATABASE: 'MSMAXX', MSSQL_USER: 'wh_ro', MSSQL_PASSWORD: 'pw', ...extra },
+      requireFirestore: false,
+      requireMssql: true,
+    });
+    const { conn, sent } = createRecordingMssqlConnection();
+    const q = buildR14102Sql({ warehouseName: cfg.r14.warehouseName, sysBranchId: cfg.r14.sysBranchId, literalForPrint: false });
+    await runReadOnlyQuery(conn, q.sql, { params: q.params });
+    assert.equal(sent.length, 1, `ต้องส่งได้เมื่อตั้งค่า ${JSON.stringify(extra)}`);
+    assert.equal(sent[0].inputs.warehouseName.value, cfg.r14.warehouseName);
   }
 });
 
@@ -534,6 +630,46 @@ test('createSyncRunner runs single-flight and merges overlapping requests into o
   assert.equal(runner.isRunning(), false);
 });
 
+// ทำให้การอ่านเอกสารหนึ่งใน mock Firestore ล้ม (จำลองเน็ตหลุด/Firestore ไม่ตอบ ที่ขอบระบบ)
+function failReadsOf(db, fullPath, error) {
+  const originalCollection = db.collection.bind(db);
+  db.collection = (colName) => {
+    const col = originalCollection(colName);
+    return {
+      ...col,
+      doc(docId) {
+        const ref = col.doc(docId);
+        if (`${colName}/${docId}` !== fullPath) return ref;
+        return { ...ref, get: async () => { throw error; } };
+      },
+    };
+  };
+  return db;
+}
+
+test('executeSyncTarget reports a failure that happens before the first step back to config/agentSync', async () => {
+  const db = failReadsOf(
+    createMockFirestore({
+      'config/agentSync': { requestId: 'req-9', target: 'r14102', status: 'idle', lastHandledRequestId: 'req-8' },
+    }),
+    'config/factorMap',
+    Object.assign(new Error('Failed to get document because the client is offline.'), { code: 'unavailable' }),
+  );
+  const { conn } = createRecordingMssqlConnection();
+
+  await assert.rejects(() => executeSyncTarget({
+    target: 'r14102',
+    requestId: 'req-9',
+    mssqlConn: conn,
+    db,
+    FieldValue: { serverTimestamp: () => 'SERVER_TIME' },
+  }));
+
+  // หน้าเว็บถือว่าคำขอ "จบแล้ว" เมื่อ lastHandledRequestId ตรงกับคำขอ และแสดง error เมื่อ status = 'error'
+  const { status, lastHandledRequestId } = db.store.get('config/agentSync');
+  assert.deepEqual({ status, lastHandledRequestId }, { status: 'error', lastHandledRequestId: 'req-9' });
+});
+
 test('resolveExecutionPlan automatically fetches r05106 before r14102 when factorMap is missing', () => {
   assert.deepEqual(resolveExecutionPlan('all'), ['r05106', 'r05105', 'r14102']);
   assert.deepEqual(resolveExecutionPlan('r14102', { hasExistingFactorMap: false }), ['r05106', 'r14102']);
@@ -544,7 +680,169 @@ test('shouldHandleSyncRequest ignores duplicate/handled requests and enforces co
   const doc = { requestId: 'req-2', target: 'r14102', lastHandledRequestId: 'req-1' };
   assert.equal(shouldHandleSyncRequest(doc, { lastSeenRequestId: null, lastHandledRequestId: 'req-1', lastRunAtMs: 0, cooldownMs: 15_000, nowMs: 50_000 }).handle, true);
   assert.equal(shouldHandleSyncRequest(doc, { lastSeenRequestId: 'req-2', lastHandledRequestId: 'req-1', lastRunAtMs: 0, cooldownMs: 15_000, nowMs: 50_000 }).handle, false);
-  assert.equal(shouldHandleSyncRequest(doc, { lastSeenRequestId: null, lastHandledRequestId: 'req-1', lastRunAtMs: 45_000, cooldownMs: 15_000, nowMs: 50_000 }).reason, 'cooldown');
+  assert.deepEqual(
+    shouldHandleSyncRequest(doc, { lastSeenRequestId: null, lastHandledRequestId: 'req-1', lastRunAtMs: 45_000, cooldownMs: 15_000, nowMs: 50_000 }),
+    { handle: false, reason: 'cooldown', retryInMs: 10_000 },
+  );
+});
+
+// เอกสาร config/agentSync ปลอม: จำลองพฤติกรรม onSnapshot ของ Firestore ที่เกี่ยวข้อง
+// - ส่ง snapshot แรกหลัง subscribe และทุกครั้งที่เอกสารเปลี่ยน
+// - หลัง error listener ถูกยกเลิกถาวร (Firestore ไม่ต่อให้เอง) — ต้อง subscribe ใหม่เท่านั้น
+function createFakeSyncDoc(initialData) {
+  let data = initialData;
+  let brokenWith = null; // ตั้งค่าไว้ = listener ที่เปิดใหม่จะพังทันทีด้วย error นี้
+  let subscribeCount = 0;
+  const listeners = new Set();
+  const snap = () => ({ exists: data != null, data: () => data });
+  return {
+    ref: {
+      onSnapshot(onNext, onError) {
+        subscribeCount += 1;
+        const listener = { onNext, onError };
+        listeners.add(listener);
+        queueMicrotask(() => {
+          if (!listeners.has(listener)) return;
+          if (brokenWith) { listeners.delete(listener); onError(brokenWith); return; }
+          onNext(snap());
+        });
+        return () => { listeners.delete(listener); };
+      },
+      async get() { return snap(); },
+    },
+    emit(next) {
+      data = next;
+      for (const l of [...listeners]) l.onNext(snap());
+    },
+    fail(err, { persist = false } = {}) {
+      if (persist) brokenWith = err;
+      for (const l of [...listeners]) { listeners.delete(l); l.onError(err); }
+    },
+    repair() { brokenWith = null; },
+    get listenerCount() { return listeners.size; },
+    get subscribeCount() { return subscribeCount; },
+  };
+}
+
+const flushAsync = () => new Promise(resolve => setImmediate(resolve));
+
+test('watchSyncRequests delivers each new request once, whether realtime or poll sees it', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
+  const doc = createFakeSyncDoc({ requestId: 'req-1', lastHandledRequestId: 'req-1', status: 'idle' });
+  const seen = [];
+  const watcher = watchSyncRequests({
+    docRef: doc.ref,
+    cooldownMs: 15_000,
+    pollMs: 60_000,
+    getRunState: () => ({ lastHandledRequestId: 'req-1', lastRunAtMs: 0 }),
+    onRequest: job => seen.push(`${job.requestId}:${job.target}:${job.reason}`),
+  });
+  t.after(() => watcher.stop());
+  await flushAsync();
+
+  doc.emit({ requestId: 'req-2', target: 'r05105', lastHandledRequestId: 'req-1' });
+  await flushAsync();
+  t.mock.timers.tick(60_000); // poll อ่านเจอคำขอเดิมซ้ำ → ห้ามส่งซ้ำ
+  await flushAsync();
+
+  assert.deepEqual(seen, ['req-2:r05105:realtime']);
+  watcher.stop();
+  assert.equal(doc.listenerCount, 0, 'stop() ต้องเลิกฟังเอกสาร');
+});
+
+test('watchSyncRequests keeps receiving requests in realtime after the listener fails', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
+  const doc = createFakeSyncDoc({ requestId: 'req-1', lastHandledRequestId: 'req-1' });
+  const seen = [];
+  const errors = [];
+  const watcher = watchSyncRequests({
+    docRef: doc.ref,
+    cooldownMs: 15_000,
+    pollMs: 60_000,
+    resubscribeDelayMs: 10_000,
+    getRunState: () => ({ lastHandledRequestId: 'req-1', lastRunAtMs: 0 }),
+    onRequest: job => seen.push(job.requestId),
+    onListenerError: async (err, source) => { errors.push(`${source}:${err.code}`); },
+  });
+  t.after(() => watcher.stop());
+  await flushAsync();
+
+  // เช่น token มีปัญหา → Firestore ยกเลิก listener ถาวร (runDaemon จะล็อกอินใหม่ใน onListenerError)
+  doc.fail(Object.assign(new Error('Missing or insufficient permissions.'), { code: 'permission-denied' }));
+  await flushAsync();
+  t.mock.timers.tick(10_000);
+  await flushAsync();
+
+  doc.emit({ requestId: 'req-2', target: 'all', lastHandledRequestId: 'req-1' });
+  await flushAsync();
+
+  assert.deepEqual(errors, ['realtime:permission-denied']);
+  assert.deepEqual(seen, ['req-2'], 'คำขอใหม่ต้องถึง Agent ทันที ไม่ใช่รอ fallback poll 60 วินาที');
+});
+
+test('watchSyncRequests starts a request that arrived during cooldown as soon as the cooldown ends', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
+  const doc = createFakeSyncDoc({ requestId: 'req-1', lastHandledRequestId: 'req-1' });
+  const seen = [];
+  const lastRunAtMs = Date.now() - 5_000; // งานก่อนหน้าเริ่มไปเมื่อ 5 วินาทีที่แล้ว
+  const watcher = watchSyncRequests({
+    docRef: doc.ref,
+    cooldownMs: 15_000,
+    pollMs: 60_000,
+    getRunState: () => ({ lastHandledRequestId: 'req-1', lastRunAtMs }),
+    onRequest: job => seen.push(job.requestId),
+  });
+  t.after(() => watcher.stop());
+  await flushAsync();
+
+  doc.emit({ requestId: 'req-2', target: 'r14102', lastHandledRequestId: 'req-1' });
+  await flushAsync();
+  assert.deepEqual(seen, [], 'ยังอยู่ในช่วง cooldown — ห้ามเริ่ม');
+
+  t.mock.timers.tick(10_000); // ครบ cooldown 15 วินาทีพอดี (ผ่านไปแล้ว 5 + รออีก 10)
+  await flushAsync();
+  assert.deepEqual(seen, ['req-2'], 'ต้องเริ่มทันทีที่ cooldown หมด ไม่ใช่รอ poll รอบถัดไป (สูงสุด 60 วินาที)');
+
+  t.mock.timers.tick(60_000); // poll รอบถัดไปเห็นคำขอเดิม → ห้ามรันซ้ำ
+  await flushAsync();
+  assert.deepEqual(seen, ['req-2']);
+});
+
+test('watchSyncRequests waits longer between re-subscribes while the listener keeps failing', async (t) => {
+  t.mock.timers.enable({ apis: ['setTimeout', 'setInterval', 'Date'], now: 1_000_000 });
+  const doc = createFakeSyncDoc({ requestId: 'req-1', lastHandledRequestId: 'req-1' });
+  const watcher = watchSyncRequests({
+    docRef: doc.ref,
+    cooldownMs: 15_000,
+    pollMs: 600_000, // ตัด poll ออกจากช่วงเวลาที่ทดสอบ
+    resubscribeDelayMs: 10_000,
+    getRunState: () => ({ lastHandledRequestId: 'req-1', lastRunAtMs: 0 }),
+    onRequest: () => {},
+  });
+  t.after(() => watcher.stop());
+  await flushAsync();
+  const tickAndFlush = async (ms) => { t.mock.timers.tick(ms); await flushAsync(); };
+
+  doc.fail(Object.assign(new Error('quota'), { code: 'resource-exhausted' }), { persist: true });
+  await flushAsync();
+  assert.equal(doc.subscribeCount, 1);
+
+  await tickAndFlush(10_000);
+  assert.equal(doc.subscribeCount, 2, 'ครั้งแรกลองใหม่หลัง 10 วินาที');
+  await tickAndFlush(10_000);
+  assert.equal(doc.subscribeCount, 2, 'ยังพังต่อ → ครั้งถัดไปต้องรอนานขึ้น (20 วินาที)');
+  await tickAndFlush(10_000);
+  assert.equal(doc.subscribeCount, 3);
+
+  doc.repair();
+  await tickAndFlush(40_000);
+  assert.equal(doc.subscribeCount, 4, 'ครั้งที่สามรอ 40 วินาที แล้วต่อติด');
+  assert.equal(doc.listenerCount, 1);
+
+  doc.fail(Object.assign(new Error('denied'), { code: 'permission-denied' }));
+  await flushAsync();
+  await tickAndFlush(10_000);
+  assert.equal(doc.subscribeCount, 5, 'ต่อติดแล้วพังรอบใหม่ → กลับมาเริ่มที่ 10 วินาที');
 });
 
 test('publicErrorMessage hides LAN IPs/paths and truncates to <= 200 chars', () => {

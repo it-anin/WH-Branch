@@ -194,7 +194,7 @@ agent/                           # ProMaxx MSSQL Read-Only → Firestore Sync Ag
 ├── package-lock.json            # lockfile สำหรับ npm ci --omit=dev บนเครื่องคลัง
 ├── .env.example                 # แม่แบบตั้งค่า MSSQL (MSMAXX/SQLSERVER) + Firebase Auth Agent
 ├── .gitattributes               # คง CRLF ดิบของ *.bat เพื่อ SHA-256 ตรงตอนดาวน์โหลดจาก GitHub
-├── mssql-readonly.mjs           # โหลด .env + ด่านชั้นที่ 2 assertReadOnlySql()
+├── mssql-readonly.mjs           # โหลด .env + ด่าน assertReadOnlySql() + allowlist SELECT 3 รายงาน (runReadOnlyQuery)
 ├── sql-queries.mjs              # SELECT สำหรับ R05.106 / R05.105 / R14.102 (ยืนยันจาก .REP + CSV จริง)
 ├── transforms.mjs               # normalize, SHA-256 hash, sharding, parity helpers กับ src/
 ├── firestore-writer.mjs         # Firebase Auth Email/Password + modular Firestore adapter + sharded/tx writes
@@ -712,7 +712,7 @@ factor + ที่มา · **ลังที่แต่ละคนแพ็�
 - **ขอบเขต:** ดึง 3 รายงานจาก ProMaxx MSSQL (Instance `SQLSERVER`, DB `MSMAXX`) ขึ้น Firestore โดยตรง: **R05.106** (`barcodeMap`/`factorMap`/`nameMap*` + transaction merge เข้า `config/catalog` โดยไม่เปลี่ยน `catalogSig`), **R05.105** (`LEVELNO = 4`, อ่าน `FMLPRICE` → `costMap`) และ **R14.102** (กรอง `WAREHOUSE.NAME = 'Warehouse'` ด้วยคู่คีย์ `(SYSBRANCHID, SYSWAREHOUSEID)` + จด `settledBoxIds` สดจาก `boxes/` → `lotMap*` + `qrProducts*`) · **Picklist ปกติ/เบิกด่วน ยังอัปโหลดไฟล์เดิม**
 - **รูปแบบการทำงาน:** 1 Agent รวม (`agent/wh-sync-agent.mjs`) รันแบบ **On-demand เท่านั้น** (0 SQL query เมื่อไม่มีคนกด) บนเครื่อง Windows ใน LAN (`C:\Users\AninMainPC\Automation\anin-wh-agent\`) ผ่าน Task Scheduler (`run-wh-agent.bat` แบบ CRLF + `ping -n 11` loop, ห้ามติ๊กหยุดหลัง 3 วัน) · มี single-flight queue, named-pipe lock (`\\.\pipe\wh-branch-sync-agent`), watchdog 180s และ log rotation ทุก 200 บรรทัด
 - **การยืนยันตัวตน & สิทธิ์:**
-  - **MSSQL:** บัญชีอ่านอย่างเดียวแยกเฉพาะชื่อ `wh_readonly` (`GRANT SELECT` เฉพาะ 10 ตาราง + ด่านชั้นที่ 2 `assertReadOnlySql()` บังคับขึ้นต้นด้วย `SELECT`)
+  - **MSSQL:** บัญชีอ่านอย่างเดียวแยกเฉพาะชื่อ `wh_readonly` (`GRANT SELECT` เฉพาะ 10 ตาราง + `DENY` เขียนทุกทางตามขั้นที่ 3 ใน `docs/mssql-readonly-grants.md`) · ในโค้ด: `assertReadOnlySql()` บังคับขึ้นต้นด้วย `SELECT` + allowlist ใน `runReadOnlyQuery` ส่งได้เฉพาะ SELECT 3 รายงาน
   - **Firebase:** ใช้บัญชี Firebase Authentication (Email/Password) เฉพาะของ Agent (UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2`) แทน Service Account JSON เพราะองค์กรเปิด GCP Org Policy `iam.disableServiceAccountKeyCreation` · ล็อกสิทธิ์เขียนสถานะใน `firestore.rules` ให้เฉพาะ UID นี้
 - **UI & Fallback:** หน้าแท็บ **รายการเบิกสินค้า** ใช้ `AgentSyncPanel.jsx` (ปุ่มดึงรวม 3 ชุด + ปุ่มดึงแยกรายชุด, ปลดล็อกให้ดึงก่อนหรือหลังอัป Picklist ได้, บังคับ cooldown 15 วินาทีทั้งฝั่ง UI + Rules + Agent, เตือนเมื่อ Agent ไม่ตอบใน 60 วิ) และเก็บ `ImportBarcodeMap`/`ImportCostMap`/`ImportLotMap` ไว้ในส่วนพับ **📂 อัปโหลดไฟล์สำรอง**
 - **โควตา Firestore:** ฝั่งเว็บ subscribe `config/agentSync` เฉพาะ Desktop `warehouse` แท็บ `list` (`shouldSubscribeToAgentSync`) · ฝั่ง Agent ไม่มี heartbeat write (0 idle writes/วัน, fallback poll 60 วิ) และเทียบ `_meta.sourceHash` บนเอกสารปลายทางจริงเพื่อข้ามการเขียน sharded docs เมื่อข้อมูลไม่เปลี่ยน
@@ -727,4 +727,4 @@ factor + ที่มา · **ลังที่แต่ละคนแพ็�
 - `data.js` ลบ mock data (`sampleLine`, `boxes`) แล้ว (28 ต.ค. 2026) — เหลือเฉพาะ `generatePOS` + `matchBarcode` ที่ใช้จริง
 - ไม่มี TypeScript · มีชุด unit/parity tests ใน `tests/` และ `agent/tests/` (รันด้วย `npm test`)
 - PDA support: **แนะนำ Broadcast Mode** (`com.kte.scan.result`) — ไม่มีปัญหา barcode ต่อกัน ไม่ต้องพึ่ง HID keyboard
-- Firestore Security Rules (`firestore.rules`): `request.auth != null` (Firebase Anonymous Auth สำหรับเว็บ/PDA) + กฎเฉพาะ `config/agentSync` ที่อนุญาตเขียนสถานะเฉพาะ Agent UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2` และบังคับ cooldown 15 วินาทีสำหรับคำขอจากเว็บ
+- Firestore Security Rules (`firestore.rules`): `request.auth != null` (Firebase Anonymous Auth สำหรับเว็บ/PDA) + กฎเฉพาะ `config/agentSync` ที่อนุญาตเขียนสถานะเฉพาะ Agent UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2` และบังคับ cooldown 15 วินาทีสำหรับคำขอจากเว็บ (wildcard `/{document=**}` ต้องยกเว้นการเขียนเอกสารนี้ ไม่งั้นกฎเฉพาะไม่มีผล — เทส `npm run test:emulator`)

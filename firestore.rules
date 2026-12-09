@@ -40,8 +40,13 @@ service cloud.firestore {
 
     // เอกสารอื่นทั้งหมดของ WH-Branch ยังคงสิทธิ์เดิม (request.auth != null)
     // เพื่อให้หน้าแพ็ค/รับสินค้า, Agent และโหมด "อัปโหลดไฟล์สำรอง" ในหน้ารายการเบิกสินค้าทำงานได้ตามปกติ
+    // ⚠ ถ้าหลาย match ครอบเอกสารเดียวกัน Firestore จะ "อนุญาตถ้ามีข้อใดข้อหนึ่งอนุญาต" — wildcard นี้ครอบ
+    //   config/agentSync ด้วย จึงต้องยกเว้นการเขียนเอกสารนั้นไว้ ไม่งั้นกฎเฉพาะด้านบน (ห้ามลบ / เว็บเขียนได้แค่
+    //   4 ฟิลด์ / cooldown 15 วิ) ไม่มีผลเลย (เทส: tests/firestore-rules.test.js)
     match /{document=**} {
-      allow read, write: if request.auth != null;
+      allow read: if request.auth != null;
+      allow write: if request.auth != null
+        && request.path != /databases/$(database)/documents/config/agentSync;
     }
   }
 }

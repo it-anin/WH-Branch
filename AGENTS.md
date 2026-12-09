@@ -34,7 +34,7 @@
    ▼
 [Windows LAN PC: C:\Users\AninMainPC\Automation\anin-wh-agent\wh-sync-agent.mjs]
    │ 3. รันแบบ single-flight queue (Named Pipe Lock: \\.\pipe\wh-branch-sync-agent)
-   │    ล็อกอิน ProMaxx ด้วยบัญชีอ่านอย่างเดียว wh_readonly + ผ่านด่าน assertReadOnlySql()
+   │    ล็อกอิน ProMaxx ด้วยบัญชีอ่านอย่างเดียว wh_readonly + ผ่านด่าน assertReadOnlySql() + allowlist SELECT 3 รายงาน
    ▼
 [ProMaxx MSSQL: BIGYAMAINPC\SQLSERVER · DB: MSMAXX]
    │ 4. SELECT (R05.106 → R05.105 → R14.102) → Normalize → คำนวณ SHA-256 hash
@@ -52,8 +52,8 @@
 
 | ตำแหน่งไฟล์ | หน้าที่ |
 |---|---|
-| `agent/wh-sync-agent.mjs` | ตัวรันหลัก (Daemon + CLI `--print-sql`, `--dry-run`, `--once`, `--force`, `--help`), single-flight queue, named-pipe lock, watchdog 180s, log rotation ทุก 200 บรรทัด (5MB) |
-| `agent/mssql-readonly.mjs` | โหลด `.env` (process.env มาก่อน), สร้าง MSSQL config (`readOnlyIntent: true`) และด่านชั้นที่ 2 `assertReadOnlySql()` |
+| `agent/wh-sync-agent.mjs` | ตัวรันหลัก (Daemon + CLI `--print-sql`, `--dry-run`, `--once`, `--force`, `--help`), `watchSyncRequests` (Realtime + poll 60s · listener พังแล้วเปิดใหม่เอง backoff 10 วิ→5 นาที · คำขอที่มาช่วง cooldown นัดเริ่มตอน cooldown หมด), single-flight queue, named-pipe lock, watchdog 180s, log rotation ทุก 200 บรรทัด (5MB) |
+| `agent/mssql-readonly.mjs` | โหลด `.env` (process.env มาก่อน), สร้าง MSSQL config (`readOnlyIntent: true`), ด่านชั้นที่ 2 `assertReadOnlySql()` (ตรวจข้อความดิบที่ส่งจริง) และด่านชั้นที่ 3 allowlist ใน `runReadOnlyQuery` (ส่งได้เฉพาะ SQL ที่ลงทะเบียนใน `loadKnownReportSql()` ตรงทุกตัวอักษร) |
 | `agent/sql-queries.mjs` | คำสั่ง `SELECT` ของ `R05.106`, `R05.105`, `R14.102` ที่ถอดและยืนยันจากไฟล์ `.REP` และ CSV จริง |
 | `agent/transforms.mjs` | normalize ข้อความ/วันที่/เลข 0 นำหน้า, SHA-256 hash แบบเรียงคีย์, chunk splitting, `applyBarcodeMapToCatalog`, `computeCatalogByPacker`, `collectLotSettledBoxIds`, `publicErrorMessage` (ตัด IP/path/≤200 ตัวอักษร) |
 | `agent/firestore-writer.mjs` | เชื่อมต่อ Firestore ด้วย Firebase Client SDK (`firebase ^12.12.1`) ล็อกอิน Email/Password + ตรวจ `FIREBASE_AGENT_UID` + adapter ครอบ `batch`/`runTransaction`/`onSnapshot`, เขียน sharded docs และอัปเดต `config/agentSync` |
@@ -62,9 +62,10 @@
 | `agent/package.json` & `package-lock.json` | dependency แยกของฝั่ง Agent (`firebase`, `mssql`) — **ไม่ถูก Vite bundle ขึ้น Vercel** |
 | `agent/.env.example` | แม่แบบการตั้งค่า (ค่าเริ่มต้น `MSSQL_INSTANCE=SQLSERVER`, `MSSQL_DATABASE=MSMAXX`, `R14_WAREHOUSE_NAME=Warehouse`) |
 | `agent/วิธีติดตั้ง-agent.md` | คู่มือติดตั้ง, อัปเดตเวอร์ชันด้วย SHA-256 (ไม่ใช้ `git pull`), ตั้ง Task Scheduler และแก้ปัญหา |
-| `agent/tests/agent.test.mjs` | Unit tests, read-only guard tests, mock Firestore tests, SQLite (`node:sqlite`) SQL logic tests |
-| `docs/mssql-readonly-grants.md` | รายชื่อ 10 ตาราง ProMaxx, สคริปต์ `CREATE LOGIN`/`CREATE USER`/`GRANT SELECT` สำหรับ `wh_readonly` และสคริปต์ตรวจด้วย `fn_my_permissions` |
-| `firestore.rules` | กฎ Firestore ล็อกสิทธิ์เขียนสถานะ `config/agentSync` ให้เฉพาะ Agent UID และบังคับ throttle 15s ฝั่งเว็บ |
+| `agent/tests/agent.test.mjs` | Unit tests, read-only guard + allowlist tests, `watchSyncRequests` tests (fake timers), mock Firestore tests, SQLite (`node:sqlite`) SQL logic tests |
+| `docs/mssql-readonly-grants.md` | รายชื่อ 10 ตาราง ProMaxx, สคริปต์ `CREATE LOGIN`/`CREATE USER`/`GRANT SELECT` สำหรับ `wh_readonly`, ขั้นที่ 3 `DENY` เขียนทุกทาง (`db_denydatawriter`, `EXECUTE`/`ALTER ON SCHEMA::dbo`) และสคริปต์ตรวจ role + สิทธิ์เขียนทุก object ด้วย `fn_my_permissions` |
+| `firestore.rules` | กฎ Firestore ล็อกสิทธิ์เขียนสถานะ `config/agentSync` ให้เฉพาะ Agent UID และบังคับ throttle 15s ฝั่งเว็บ (wildcard ยกเว้นการเขียนเอกสารนี้ไว้ ดูหัวข้อ 5) |
+| `tests/firestore-rules.test.js` | เทส `firestore.rules` บน Firestore Emulator: ล็อก `config/agentSync`, ฟังก์ชันเขียนสถานะของ Agent ตัวจริง และ collection ของ flow แพ็ค → ส่งออก → รับสินค้า ยังเขียนได้ (`npm run test:emulator`) |
 | `src/agentSyncHelpers.js` | Helper ฝั่งเว็บ: `shouldSubscribeToAgentSync`, cooldown 15s, ตรวจ Agent ไม่ตอบ 60s, derive สถานะรายชุด |
 | `src/components/AgentSyncPanel.jsx` | UI แผงดึง SQL (ปุ่มรวม 3 ชุด + ปุ่มแยกรายชุด + แบนเนอร์เตือน/error + ส่วนพับ **📂 อัปโหลดไฟล์สำรอง**) |
 | `tests/agent-sync.test.js` | เทส helper ฝั่งเว็บ + Cross-module parity tests เทียบ `agent/transforms.mjs` กับ `src/r14QrHelpers.js`, `src/warehouseHelpers.js` และ `src/units.js` |
@@ -87,6 +88,8 @@
 - **Agent UID ที่ผูกใน `firestore.rules`:** `jn9ljbvVjXT81T2LX4DPGGnRf5m2`
   - `config/agentSync`: `isAgent()` เขียนสถานะ/ผลลัพธ์ได้เต็มสิทธิ์ · เว็บ (Anonymous Auth) อ่านได้และเขียนได้เฉพาะ 4 ฟิลด์คำขอ (`requestId`, `target`, `requestedBy`, `refreshRequestedAt == request.time`) โดยมี cooldown 15 วินาทีที่ฝั่ง Firestore Rules · ห้าม client ลบเอกสารนี้ (`allow delete: if false`)
   - เอกสารอื่นยังคง `request.auth != null` เพื่อให้ระบบหลักและโหมด **📂 อัปโหลดไฟล์สำรอง** ทำงานได้ปกติ
+  - Firestore อนุญาตถ้า `match` ใดข้อหนึ่งอนุญาต — wildcard `/{document=**}` จึงต้องยกเว้นการเขียน `config/agentSync` (ก่อน ธ.ค. 2026 ไม่ได้ยกเว้น กฎเฉพาะด้านบนทั้งหมดไม่มีผล) · กฎ `match` เฉพาะเอกสารใหม่ทุกข้อต้องยกเว้นใน wildcard แบบเดียวกัน
+  - แก้ `firestore.rules` แล้วรัน `npm run test:emulator` และ **Publish ใน Firebase Console เอง** (`firebase.json` ไม่มีส่วน deploy rules)
 - **การประหยัดโควตา Firestore:**
   - ฝั่งเว็บ subscribe `config/agentSync` เฉพาะเมื่อ `shouldSubscribeToAgentSync()` เป็นจริง (**Desktop + `role === 'warehouse'` + `tab === 'list'`** เท่านั้น — PDA และสาขาไม่ subscribe)
   - ฝั่ง Agent ไม่มี heartbeat write (0 idle writes/วัน) ใช้ `onSnapshot` เป็นหลัก + fallback `getDoc` ทุก 60 วินาที (~1,440 reads/วัน)
@@ -112,6 +115,10 @@ npm --prefix agent test
 # ทดสอบ build ฝั่งเว็บ (ยืนยันว่า agent/ ไม่ถูก bundle)
 npm run build
 
+# เทสที่ต้องใช้ Firestore Emulator รวม firestore.rules (ข้ามอัตโนมัติถ้าไม่ได้ตั้ง FIRESTORE_EMULATOR_HOST)
+# เปิด emulator ก่อน เช่น java -jar cloud-firestore-emulator.jar --host=127.0.0.1 --port=8080
+FIRESTORE_EMULATOR_HOST=127.0.0.1:8080 npm run test:emulator
+
 # ตรวจคำสั่ง SQL โดยไม่ต้องมี .env
 node agent/wh-sync-agent.mjs --print-sql
 
@@ -125,6 +132,7 @@ git diff --check
 
 1. **ห้ามเปลี่ยน `agent/run-wh-agent.bat` เป็น LF หรือใช้คำสั่ง `timeout`** — Task Scheduler ที่ไม่มีหน้าจอจะทำให้ `timeout` ล้มทันทีแล้ววนลูปรัว ต้องใช้ `ping -n 11 127.0.0.1 > nul` และคง CRLF ผ่าน `agent/.gitattributes`
 2. **ห้ามตัดคำสั่ง `SELECT` ไปขึ้นต้นด้วย `WITH` (CTE) ใน `sql-queries.mjs`** — ด่าน `assertReadOnlySql()` บังคับให้คำสั่ง SQL ขึ้นต้นด้วย `SELECT` เท่านั้น (ให้ใช้ derived table `SELECT ... FROM (...) S` แทน)
+   - **เพิ่มรายงานใหม่ หรือ builder ที่ได้ข้อความ SQL หลายแบบ → ลงทะเบียนทุกแบบใน `loadKnownReportSql()`** (`mssql-readonly.mjs`) ไม่งั้น `runReadOnlyQuery` ปฏิเสธก่อนถึง SQL Server · ค่าที่มาจาก `.env` ส่งเป็นพารามิเตอร์ (`@warehouseName`, `@sysBranchId`) เสมอ — allowlist เทียบทุกตัวอักษร ถ้าฝังค่าลงข้อความ SQL จะถูกบล็อกบนเครื่องจริง (มีเทสครอบทุกค่าตั้ง `R14_*`)
 3. **อย่าลืม `fb.close()` (`terminate` + `signOut` + `deleteApp`)** ในโหมด `--once` และตอน shutdown — ไม่งั้น Node.js จะค้างไม่ยอมจบโปรเซสเพราะ socket ของ Firebase Client SDK ยังเปิดอยู่
-4. **ถ้ามีการแก้สิทธิ์บัญชี MSSQL ที่แชร์กับโปรเจ็กต์อื่น** — ตรวจสิทธิ์ 10 ตารางด้วย `fn_my_permissions` ใน [docs/mssql-readonly-grants.md](docs/mssql-readonly-grants.md) เสมอ (ห้ามทดสอบด้วยการลองเขียนจริง)
+4. **ถ้ามีการแก้สิทธิ์บัญชี MSSQL ที่แชร์กับโปรเจ็กต์อื่น** — รันชุดตรวจใน [docs/mssql-readonly-grants.md](docs/mssql-readonly-grants.md) ให้ครบ (A1–A3 ด้วย `sa`, B1–B3 ล็อกอินด้วย `wh_readonly`): ต้องได้ `SELECT` ครบ 10 ตาราง และไม่มีสิทธิ์เขียน object ใดเลย (ห้ามทดสอบด้วยการลองเขียนจริง)
 5. **ถ้าเปลี่ยน logic ใน `src/r14QrHelpers.js`, `src/warehouseHelpers.js` หรือ `src/components/Import*.jsx`** — ต้องอัปเดต `agent/transforms.mjs` ให้ตรงกันและรัน `tests/agent-sync.test.js` เพื่อยืนยัน parity ทุกครั้ง

@@ -3,10 +3,13 @@ import path from 'node:path';
 
 // ด่านชั้นที่ 2 ป้องกันการส่งคำสั่งเขียน/DDL/Stored Procedure ไปยัง MSSQL
 // ชั้นหลักคือสิทธิ์บัญชีฐานข้อมูลแบบ READ-ONLY (GRANT SELECT เฉพาะตารางที่ใช้)
-const WRITE_KEYWORDS = /\b(INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|TRUNCATE|EXEC|EXECUTE|INTO|GRANT|REVOKE|DENY|BACKUP|RESTORE|DBCC|SHUTDOWN|BULK|OPENROWSET|OPENDATASOURCE|OPENQUERY|WRITETEXT|UPDATETEXT|KILL|RECONFIGURE)\b/i;
+// ขอบคำเขียนเองแทน \b: ด้านซ้ายยอมให้ "ตัวเลข" ติดกันได้ เพราะ SQL Server อ่าน "1DELETE" เป็นเลข 1 + คำสั่ง DELETE
+// (\b มองว่าเลขกับตัวอักษรเป็นคำเดียวกันจึงไม่จับ) ส่วนตัวอักษร/ _ @ # $ ติดกัน = เป็นชื่อ identifier ไม่ใช่คำสั่ง
+const WRITE_KEYWORDS = /(?<![\p{L}\p{M}_@#$])(INSERT|UPDATE|DELETE|MERGE|DROP|ALTER|CREATE|TRUNCATE|EXEC|EXECUTE|INTO|GRANT|REVOKE|DENY|BACKUP|RESTORE|DBCC|SHUTDOWN|BULK|OPENROWSET|OPENDATASOURCE|OPENQUERY|WRITETEXT|UPDATETEXT|KILL|RECONFIGURE)(?![\p{L}\p{M}\p{N}_@#$])/iu;
 
 export function assertReadOnlySql(text) {
   const raw = String(text ?? '');
+  // ตัดคอมเมนต์เฉพาะตอนเช็คว่าขึ้นต้นด้วย SELECT เท่านั้น
   const code = raw
     .replace(/\/\*[\s\S]*?\*\//g, ' ') // ตัดคอมเมนต์ /* ... */
     .replace(/--[^\r\n]*/g, ' ');      // ตัดคอมเมนต์ --
@@ -14,10 +17,13 @@ export function assertReadOnlySql(text) {
   if (!/^\s*SELECT\b/i.test(code)) {
     throw new Error('ส่งได้เฉพาะคำสั่ง SELECT เท่านั้น');
   }
-  if (code.includes(';')) {
+  // เช็ค ; และคำสั่งเขียนจาก "ข้อความดิบที่ส่งไป server จริง" เสมอ — ห้ามเช็คจากสำเนาที่ตัดคอมเมนต์แล้ว
+  // เพราะ '--' หรือ '/*' ที่อยู่ในเครื่องหมายคำพูด (string literal) ไม่ใช่คอมเมนต์ใน T-SQL
+  // ถ้าตัดทิ้งก่อนเช็ค คำสั่ง DELETE ที่ตามหลังจะหายไปจากการตรวจ แต่ยังถูกส่งไปรันจริง
+  if (raw.includes(';')) {
     throw new Error('ห้ามมีเครื่องหมาย ; หรือหลายคำสั่งใน SQL เดียว');
   }
-  const found = code.match(WRITE_KEYWORDS);
+  const found = raw.match(WRITE_KEYWORDS);
   if (found) {
     throw new Error(`พบคำสั่ง ${found[1].toUpperCase()} — ห้ามเขียนหรือแก้ไขฐานข้อมูลต้นทาง`);
   }
@@ -181,8 +187,29 @@ export async function createReadOnlyPool(mssqlConfig) {
   return { pool, sql };
 }
 
+// ด่านชั้นที่ 3 (allowlist): ส่งถึง ProMaxx ได้เฉพาะ SQL รายงาน 3 ชุดที่ Agent ถูกสร้างมาให้รัน "ตรงทุกตัวอักษร"
+// แม้ SELECT ที่ดูปลอดภัยแต่ไม่อยู่ในรายการก็ไม่ส่ง — ค่าที่เปลี่ยนได้ (ชื่อคลัง / SYSBRANCHID) เป็นพารามิเตอร์ จึงไม่ทำให้ข้อความ SQL เปลี่ยน
+let knownReportSql = null;
+async function loadKnownReportSql() {
+  if (!knownReportSql) {
+    // import แบบ dynamic เพื่อไม่ให้ import วนกัน (sql-queries.mjs import assertReadOnlySql จากไฟล์นี้)
+    const queries = await import('./sql-queries.mjs');
+    knownReportSql = new Set([
+      queries.buildR05106Sql().sql,
+      queries.buildR05105Sql().sql,
+      queries.buildR14102Sql({ sysBranchId: null }).sql,
+      queries.buildR14102Sql({ sysBranchId: 0 }).sql, // ฉบับจำกัดสาขา (ตั้ง R14_SYSBRANCHID) — ค่าจริงส่งผ่าน @sysBranchId
+    ]);
+  }
+  return knownReportSql;
+}
+
 export async function runReadOnlyQuery({ pool, sql }, queryText, { params = {}, timeoutMs } = {}) {
   assertReadOnlySql(queryText);
+  const known = await loadKnownReportSql();
+  if (!known.has(queryText)) {
+    throw new Error('ส่งได้เฉพาะ SQL รายงาน R05.106 / R05.105 / R14.102 ที่กำหนดไว้ใน sql-queries.mjs เท่านั้น');
+  }
   const request = pool.request();
   if (timeoutMs) request.timeout = timeoutMs;
   for (const [name, spec] of Object.entries(params)) {

@@ -11,7 +11,7 @@
    - สร้างบัญชี Email/Password ใน Firebase Console → **Authentication → Users** (UID ที่ผูกไว้ใน `firestore.rules`: `jn9ljbvVjXT81T2LX4DPGGnRf5m2`)
    - เก็บอีเมลและรหัสผ่านไว้ใส่เฉพาะในไฟล์ `agent/.env` บนเครื่อง Windows เท่านั้น (**ห้ามส่งผ่านแชต และห้าม commit ลง Git**)
 3. **สิทธิ์ READ-ONLY บน ProMaxx MSSQL Server**:
-   - ดูรายชื่อตารางทั้ง 10 ตารางและสคริปต์ตรวจสิทธิ์ใน [../docs/mssql-readonly-grants.md](../docs/mssql-readonly-grants.md)
+   - รันสคริปต์ขั้นที่ 1–3 ใน [../docs/mssql-readonly-grants.md](../docs/mssql-readonly-grants.md) (ขั้นที่ 3 = ปิดสิทธิ์เขียนทุกทางด้วย `DENY`) แล้วรันชุดตรวจ A1–A3 / B1–B3 ให้ผ่านครบ
    - **ห้ามใช้บัญชี `sa`** และ **ห้ามทดสอบสิทธิ์ด้วยการลองเขียนข้อมูลจริง** (ให้ตรวจด้วย `fn_my_permissions`)
 4. **Firestore Rules**:
    - นำกฎทั้งหมดจากไฟล์ `firestore.rules` ที่ root ของโปรเจ็กต์ไปวางใน Firebase Console → **Firestore Database → Rules** แล้วกด **Publish**
@@ -108,6 +108,11 @@ npm ci --omit=dev
 - **อาการ: "ล็อกอินบัญชี Firebase ของ Agent ไม่สำเร็จ" หรือ `permission-denied` บน `config/agentSync`**
   1. ตรวจ `FIREBASE_AGENT_EMAIL` และ `FIREBASE_AGENT_PASSWORD` ใน `.env`
   2. ตรวจว่าได้ Publish ไฟล์ `firestore.rules` (ที่มี UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2`) ใน Firebase Console แล้ว
+- **อาการ: หน้าเว็บขึ้น "⚠ ส่งคำขอไม่ได้ — อาจอยู่ในช่วง cooldown 15 วินาที..."**
+  - Firestore Rules ปฏิเสธคำขอที่ส่งถี่กว่า 15 วินาที (นับด้วยนาฬิกาเซิร์ฟเวอร์) — รอสักครู่แล้วกดใหม่ ถ้านาฬิกาเครื่องที่กดเดินเร็วกว่าจริงก็เจอได้บ้าง
+- **อาการ: log ขึ้น "อ่าน config/agentSync ไม่สำเร็จ [realtime] ... — จะเปิด Realtime ใหม่ใน N วินาที"**
+  - Agent เปิดการฟังคำขอใหม่เอง (รอห่างขึ้นเรื่อย ๆ สูงสุด 5 นาทีถ้ายังพัง) ไม่ต้องรีสตาร์ท
+  - ถ้าขึ้นซ้ำต่อเนื่องเป็น `permission-denied` → ตรวจรหัสผ่าน/UID ตามหัวข้อด้านบน · ถ้าเป็น `resource-exhausted` → โควตา Firestore รายวันหมด (รอรอบวันใหม่ หรือใช้ 📂 อัปโหลดไฟล์สำรอง)
 - **อาการ: "พบ Agent (wh-branch-sync-agent) กำลังทำงานอยู่แล้ว"**
   - เป็นระบบ named-pipe lock กันเปิดซ้ำ ให้เช็ค Task Manager ว่ามี `node.exe` ที่รัน `wh-sync-agent.mjs` ค้างอยู่ก่อนเปิดใหม่
 - **อาการ: "บัญชี SQL ไม่มีสิทธิ์อ่านตารางที่ต้องใช้"**
