@@ -506,9 +506,19 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
       sx = 1 + squash;
       sy = 1 - squash;
     } else {
-      const breath = Math.sin(t * 0.0026 + ch.idlePhase);
+      const breath = Math.sin(t * 0.0024 + ch.idlePhase);
       sx = 1 - breath * 0.012;
       sy = 1 + breath * 0.02;
+      tilt = Math.sin(t * 0.0014 + ch.idlePhase * 1.7) * 0.022;
+    }
+
+    // Elastic Turn Pop นุ่ม ๆ (~160ms) เวลาพลิกทิศเดิน — ไม่บีบตัวผ่าน 0 จึงไม่กระพริบ
+    if (ch.turnPop > 0) {
+      const tp = 1 - ch.turnPop;
+      const curve = Math.sin(tp * Math.PI) * (1 - tp * 0.35);
+      sx *= 1 - curve * 0.12;
+      sy *= 1 + curve * 0.05;
+      hop += curve * 1.8;
     }
   }
 
@@ -522,12 +532,12 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
   ctx.restore();
 
   const localRect = computeChibiSpriteRect(0, 0, CHIBI_DRAW_SIZE, CHIBI_SPRITE_METRICS);
-  const flip = Math.abs(ch.flipX) < 0.08 ? (ch.facing >= 0 ? 0.08 : -0.08) : ch.flipX;
+  const dirSign = ch.facing < 0 ? -1 : 1;
 
   ctx.save();
   ctx.translate(x, y - hop);
   ctx.rotate(tilt);
-  ctx.scale(flip * sx, sy);
+  ctx.scale(dirSign * sx, sy);
   if (sprite) {
     const slot = selectSpriteFrameSlot({
       walking: walking && !reducedMotion,
@@ -779,7 +789,6 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
   // Sync metadata/progress (ชื่อ สี สถานะครบ 100%) เข้า charsRef แบบเรียลไทม์ + ตรวจจับจังหวะเพิ่งครบ 100% เพื่อกระโดดดีใจ
   useEffect(() => {
     if (!charsRef.current || !layoutRef.current) return;
-    const now = performance.now();
     const prevByCode = new Map(charsRef.current.map(c => [c.code, c]));
     charsRef.current = packers.map((p, i) => {
       const existing = prevByCode.get(p.code);
@@ -802,9 +811,9 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
         code: p.code, name: p.name, color: p.color, avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc,
         done: p.done, pct: p.pct,
         x: homePt.x, y: layoutRef.current.mainAisleY,
-        facing: 1, baseFacing: 1, flipX: 1,
+        facing: 1, turnPop: 0,
         walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
-        idlePhase: i * 1.35, nextGlanceAt: now + 5000 + i * 1300, glanceUntil: 0,
+        idlePhase: i * 1.35,
         dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
         lastActive: 0, cur: 'home', wp: [],
@@ -952,15 +961,22 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
       return { want, wantKey, dest };
     };
 
-    const nowInit = performance.now();
+    const setFacing = (ch, nextDir, animate = true) => {
+      const dir = nextDir < 0 ? -1 : 1;
+      if (ch.facing !== dir) {
+        ch.facing = dir;
+        if (animate) ch.turnPop = 1;
+      }
+    };
+
     if (!charsRef.current) {
       const initialChars = packers.map((p, i) => ({
         code: p.code, name: p.name, color: p.color, avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc,
         done: p.done, pct: p.pct,
         x: nextLayout.home[i].x, y: nextLayout.mainAisleY,
-        facing: 1, baseFacing: 1, flipX: 1,
+        facing: 1, turnPop: 0,
         walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
-        idlePhase: i * 1.35, nextGlanceAt: nowInit + 5500 + i * 1400, glanceUntil: 0,
+        idlePhase: i * 1.35,
         dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
         lastActive: 0, cur: 'home', wp: [],
@@ -971,7 +987,7 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
         ch.x = dest.x;
         ch.y = dest.y;
         ch.cur = wantKey;
-        if (dest.face) { ch.facing = dest.face; ch.baseFacing = dest.face; ch.flipX = dest.face; }
+        if (dest.face) setFacing(ch, dest.face, false);
       });
       charsRef.current = initialChars;
     } else {
@@ -983,7 +999,7 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
         ch.cur = wantKey;
         ch.wp = [];
         ch.walkingLabel = '';
-        if (dest.face) { ch.facing = dest.face; ch.baseFacing = dest.face; }
+        if (dest.face) setFacing(ch, dest.face, false);
       });
     }
 
@@ -1031,7 +1047,6 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
           });
           ch.walkSpeed = computeWalkSpeed(pathLen);
           ch.wp = wp;
-          ch.glanceUntil = 0;
         }
 
         if (ch.wp.length) {
@@ -1046,7 +1061,7 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
               ch.walkingNorth = false;
               ch.walkCycleIdx = 0;
               ch.walkStepT = 0;
-              if (dest.face) { ch.facing = dest.face; ch.baseFacing = dest.face; }
+              if (dest.face) setFacing(ch, dest.face, true);
               // ถึงเชลฟ์เป้าหมายแล้ว → กระโดดหยิบของ + เด้ง +N และประกายเวท
               if (ch.pendingPopCount > 0) {
                 const amt = ch.pendingPopCount;
@@ -1059,7 +1074,7 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
           } else {
             ch.x += (dx / dist) * sp;
             ch.y += (dy / dist) * sp;
-            if (Math.abs(dx) > 0.5) ch.facing = dx > 0 ? 1 : -1;
+            if (Math.abs(dx) > 2) setFacing(ch, dx > 0 ? 1 : -1, true);
             ch.walkingNorth = dy < 0 && Math.abs(dy) >= Math.abs(dx);
 
             const stepInterval = Math.max(105, Math.min(155, 19500 / (ch.walkSpeed || 160)));
@@ -1092,22 +1107,9 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
             ch.pendingPopCount = 0;
             triggerArrivalPick(ch, amt);
           }
-
-          // พฤติกรรมตอนว่าง (Idle): เหลียวมองซ้าย-ขวาเบา ๆ นาน ๆ ทีโดยยืนนิ่งที่เชลฟ์เดิม
-          if (!reducedMotion && ch.pickHop <= 0 && ch.cheerT <= 0) {
-            if (ch.glanceUntil > 0 && t >= ch.glanceUntil) {
-              ch.glanceUntil = 0;
-              ch.facing = ch.baseFacing || 1;
-              ch.nextGlanceAt = t + 5500 + Math.random() * 4500;
-            } else if (ch.glanceUntil === 0 && t >= ch.nextGlanceAt) {
-              ch.facing = -(ch.baseFacing || 1);
-              ch.glanceUntil = t + 1350;
-            }
-          }
         }
 
-        // พลิกซ้าย-ขวาแบบนุ่มนวล
-        ch.flipX += (ch.facing - ch.flipX) * Math.min(1, dt * 0.018);
+        if (ch.turnPop > 0) ch.turnPop = Math.max(0, ch.turnPop - dt / 160);
         if (ch.pop > 0) {
           ch.pop = Math.max(0, ch.pop - dt / 1150);
           if (ch.pop === 0) ch.popCount = 0;

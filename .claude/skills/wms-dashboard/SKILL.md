@@ -31,7 +31,7 @@ description: Use when touching src/screens/PackerDashboard.jsx or src/packerAvat
 - **ตัวละคร 2D Chibi & แอนิเมชัน (`src/packerAvatars.js` + `public/characters/chibi/`):**
   - ข้อมูลสี 6+2 สีไม่ซ้ำ (`PACKER_COLORS`), ภาพเดี่ยว (`256×256` ใช้บนการ์ด) และ Sprite Sheet ท่าเดิน (`public/characters/chibi/sheets/*.png`, `768×256` 3 เฟรม `front_idle / stride_A / stride_B` — และรองรับอัปเกรดเป็น `1536×256` 6 เฟรมเพิ่มมุมหันหลังอัตโนมัติผ่าน `selectSpriteFrameSlot`) อยู่ที่ [`src/packerAvatars.js`](src/packerAvatars.js)
   - 2-Stage Scan Feedback: ตอนออกเดินแสดงแท็กจุดหมาย `→ B85` + ไฮไลต์เบย์ทันที · พอเดินถึงเชลฟ์แล้วจึงกระโดดหยิบของ (`pickHop`) พร้อมเด้งขวดยา `+1/+2/+3` สะสมและประกายดาวเวท 4 แฉก (ถ้าอยู่เชลฟ์เดิมอยู่แล้วเด้งทันที)
-  - ตอนว่าง (Idle): หายใจเบา ๆ + เหลียวมองซ้าย-ขวาเป็นระยะโดยยืนนิ่งที่เชลฟ์เดิม · ตอนเพิ่งแพ็คครบ 100%: กระโดดดีใจ 2 จังหวะพร้อมดาวทองกระจาย 1 รอบ แล้วลอยมงกุฎทองค้างไว้ (เคารพ `prefers-reduced-motion`)
+  - ตอนว่าง (Idle): หายใจเบา ๆ + โยกเอียงละมุน (`±1.2°`) โดยยืนนิ่งที่เชลฟ์เดิม (พลิกซ้าย-ขวาเฉพาะเวลาเดิน/ถึงเชลฟ์ด้วย Elastic Turn Pop ~160ms ไม่บีบผ่าน 0 จึงไม่กระพริบ) · ตอนเพิ่งแพ็คครบ 100%: กระโดดดีใจ 2 จังหวะพร้อมดาวทองกระจาย 1 รอบ แล้วลอยมงกุฎทองค้างไว้ (เคารพ `prefers-reduced-motion`)
   - ระหว่างรอภาพ PNG โหลดเสร็จ ใช้ `drawSoftFallbackChibi` (ภาพร่าง 2D นุ่ม ๆ ไม่ใช่ 8-bit pixel)
 
 **เพิ่ม/เปลี่ยนภาพ Chibi พนักงาน → ดู skill `packer-avatar-pixellab`** (แนวทาง 2D Chibi Fantasy 256×256 PNG ล่าสุด)
