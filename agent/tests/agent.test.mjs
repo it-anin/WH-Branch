@@ -389,6 +389,85 @@ test('transformR14102Rows filters Warehouse, drops negative lots, and resolves E
   assert.equal(snap.counts.warehouseRowCount, 4);
 });
 
+// แถวรูปแบบเดียวกับผลลัพธ์ buildR14102Sql: 1 แถว = 1 กลุ่มย่อย (LOT สะกดตรงตัว, EXP)
+// inLines = จำนวนบรรทัดใบรับในกลุ่ม (0 = กลุ่มที่มีแต่ใบจ่าย ไม่มีวันที่ใบรับ)
+function r14SqlRow({ sku, lot, exp = null, qty, inLines = 1, firstIn = null, latestIn = null, unit = 'ขวด' }) {
+  const date103 = iso => (iso ? `${iso.slice(8, 10)}/${iso.slice(5, 7)}/${iso.slice(0, 4)}` : null);
+  return {
+    TRANDATE: latestIn,
+    CF_EXPIREDATE_TEXT: exp,
+    CF_TRANDATE: date103(latestIn),
+    CF_FIRST_IN_TRANDATE: firstIn,
+    CF_IN_LINE_COUNT: inLines,
+    CF_SYSBRANCHID: 0,
+    CF_SYSWAREHOUSEID: 0,
+    CF_WAREHOUSE_NAME: 'Warehouse',
+    CF_ITEMID: sku,
+    CF_ITEMNAME: `Item ${sku}`,
+    CF_LOTNO: lot,
+    CF_UNITNAME: unit,
+    CF_QUANTITY: `${qty}.0000`,
+  };
+}
+
+test('transformR14102Rows counts each LOT like R01.119 and takes EXP only from receipts that carry one', () => {
+  const received = (sku, lot, exp, qty, firstIn, latestIn = firstIn) => r14SqlRow({ sku, lot, exp, qty, firstIn, latestIn });
+  const outflowOnly = (sku, lot, exp, qty) => r14SqlRow({ sku, lot, exp, qty, inLines: 0 });
+  const rows = [
+    // 800412: ตัวสะกด c เล็ก / C ใหญ่ = LOT เดียวกัน + บรรทัดไม่มี EXP นับรวม → 27 เท่าของจริง
+    received('800412', 'B50OC002.LP01', '14/02/2028', -12, '2026-03-06 15:29:12', '2026-12-07 10:17:39'),
+    received('800412', 'B50Oc002.LP01', '14/02/2028', -12, '2026-07-27 16:26:58'),
+    received('800412', 'B50Oc002.LP01', null, 3, '2026-05-01 10:00:00'),
+    received('800412', 'B50OC002.LP01', null, 48, '2026-09-01 10:00:00'),
+    // 300282: กลุ่มที่มีแต่ใบจ่าย (EXP ปีเพี้ยน 9456) หักยอดได้ แต่ห้ามเป็นที่มาของ EXP
+    received('300282', 'NOLOT', '01/01/2027', 2444, '2024-07-01 09:00:00'),
+    outflowOnly('300282', 'NOLOT', '31/12/9456', -1963),
+    // 700129: รับ-จ่ายหมดแล้ว (จ่ายไม่ใส่ EXP / จ่ายด้วย EXP ต่างจากตอนรับ) → 0 ไม่ขึ้น
+    received('700129', '104273', '01/01/2027', 20, '2024-05-01 09:00:00'),
+    outflowOnly('700129', '104273', null, -20),
+    received('700129', '133772', '31/07/2029', 1755, '2024-03-01 09:00:00'),
+    outflowOnly('700129', '133772', '01/07/2029', -1755),
+    // LOT ก่อน SOP 2024 ไม่เคยรับเข้าแบบมี EXP → ไม่ขึ้น แม้ยอดเป็นบวก
+    received('700129', 'OLD01', null, 40, '2023-01-01 09:00:00'),
+    // EXP มาจากใบรับล่าสุดที่มี EXP แม้กลุ่มนั้นยอดสุทธิเป็น 0
+    received('700129', 'Z9', '01/01/2028', 10, '2026-01-01 09:00:00'),
+    received('700129', 'Z9', '01/06/2028', 0, '2026-06-01 09:00:00'),
+    // ใบรับล่าสุดเวลาเดียวกันแต่ EXP ต่างกัน → หน้าแพ็คเลือก EXP ไกลสุดตามวันที่จริง (ไม่ใช่ตามตัวอักษร) หน้า QR แจ้ง exp_conflict
+    received('100001', 'A1', '31/12/2027', 5, '2026-11-01 10:00:00'),
+    received('100001', 'A1', '01/03/2028', 5, '2026-11-01 10:00:00'),
+    // ใบรับแรกสุดเวลาเท่ากัน → ตัวสะกดที่รหัสอักขระน้อยสุด
+    received('100002', 'ab1', '01/01/2028', 3, '2026-01-05 08:00:00', '2026-02-01 08:00:00'),
+    received('100002', 'AB1', '01/01/2028', 4, '2026-01-05 08:00:00'),
+    // ตัวสะกดที่มีแต่ใบจ่ายไม่ถูกเลือก แม้รหัสอักขระน้อยกว่า
+    outflowOnly('100003', 'Q7', null, -2),
+    received('100003', 'q7', '01/06/2027', 10, '2026-03-01 09:00:00'),
+  ];
+
+  const snap = transformR14102Rows(rows, {});
+  assert.deepEqual(snap.lotMap, {
+    '100001': [{ lot: 'A1', qty: 10, exp: '01/03/2028' }],
+    '100002': [{ lot: 'AB1', qty: 7, exp: '01/01/2028' }],
+    '100003': [{ lot: 'q7', qty: 8, exp: '01/06/2027' }],
+    '300282': [{ lot: 'NOLOT', qty: 481, exp: '01/01/2027' }],
+    '700129': [{ lot: 'Z9', qty: 10, exp: '01/06/2028' }],
+    '800412': [{ lot: 'B50OC002.LP01', qty: 27, exp: '14/02/2028' }],
+  });
+
+  assert.deepEqual(snap.qrProducts['800412'].lots, [{ lot: 'B50OC002.LP01', exp: '14/02/2028', validation: 'valid' }]);
+  assert.deepEqual(snap.qrProducts['300282'].lots, [{ lot: 'NOLOT', exp: '01/01/2027', validation: 'valid' }]);
+  assert.deepEqual(snap.qrProducts['100001'].lots, [
+    { lot: 'A1', exp: '', validation: 'exp_conflict', expCandidates: ['01/03/2028', '31/12/2027'] },
+  ]);
+  assert.deepEqual(snap.qrProducts['700129'].lots.map(l => l.lot), ['Z9']);
+  assert.deepEqual(snap.counts.warningCounts, { exp_conflict: 1 });
+
+  // ลำดับแถวจาก SQL ต้องไม่มีผลกับผลลัพธ์
+  const reversed = transformR14102Rows([...rows].reverse(), {});
+  assert.deepEqual(reversed.lotMap, snap.lotMap);
+  assert.deepEqual(reversed.qrProducts, snap.qrProducts);
+  assert.equal(reversed.hash, snap.hash);
+});
+
 // ── 3. Firestore Writer Tests (Hash skip, Clear invalidation, Catalog tx merge, settledBoxIds) ──
 
 test('Firestore writers skip writes when hash matches, and rewrite after clear or manual upload', async () => {
@@ -477,7 +556,7 @@ test('Firestore writers skip writes when hash matches, and rewrite after clear o
 
 // ── 4. SQL Logic Tests on Mock ProMaxx Tables (SQLite in-memory via node:sqlite) ──
 
-test('ProMaxx SQL JOIN/WHERE/GROUP BY logic prevents cross-branch multiplication and duplicate receipt counting', () => {
+test('ProMaxx R05.106 / R05.105 SQL logic skips deposit, hidden and non-level-4 rows', () => {
   const sqlite = new DatabaseSync(':memory:');
   sqlite.exec(`
     CREATE TABLE ITEMS (SYSITEMID INT, ITEMID TEXT, ITEMNAME TEXT, ORDINARY INT, FShowOnReport INT, FUSED INT);
@@ -485,15 +564,6 @@ test('ProMaxx SQL JOIN/WHERE/GROUP BY logic prevents cross-branch multiplication
     CREATE TABLE ITEMUNIT (SYSITEMID INT, SYSUNITID INT, BASEMULTIPLE REAL, MULTIPLE REAL);
     CREATE TABLE UNITNAME (SYSUNITID INT, UNITNAME TEXT);
     CREATE TABLE ITEMPRICELEVEL (SYSITEMID INT, SYSUNITID INT, LEVELNO INT, PRICE REAL, FMLPRICE TEXT);
-    CREATE TABLE BRANCH (SYSBRANCHID INT, NAME TEXT);
-    CREATE TABLE WAREHOUSE (SYSBRANCHID INT, SYSWAREHOUSEID INT, NAME TEXT);
-    CREATE TABLE VOUCHER (SYSVOUCHERID INT, FSTOCKMAIN INT);
-    CREATE TABLE TRANS (SYSTRANNO INT, SYSVOUCHERID INT, SYSBRANCHID INT, SYSWAREHOUSEID INT, TRANDATE TEXT, FCANCEL INT, FAPPROVE INT, FTaxInvoiceReplacement INT, FVoidTaxInvoice INT);
-    CREATE TABLE TRANDETAILITEM (SYSTRANNO INT, SYSITEMID INT, LOTNO TEXT, EXPIREDATE TEXT, BASEQUANTITY REAL, FPROCESS INT);
-
-    INSERT INTO BRANCH VALUES (0, 'อนิน สาขาแยกชากค้อ'), (1, 'SRC');
-    -- บทเรียนข้อ 5: ทั้ง 2 สาขามี SYSWAREHOUSEID = 0 แต่ชื่อคลังต่างกัน
-    INSERT INTO WAREHOUSE VALUES (0, 0, 'Warehouse'), (1, 0, 'SRC');
 
     INSERT INTO UNITNAME VALUES (1, 'แผง'), (2, 'กล่อง');
     INSERT INTO ITEMS VALUES
@@ -508,33 +578,6 @@ test('ProMaxx SQL JOIN/WHERE/GROUP BY logic prevents cross-branch multiplication
       (10, 1, 4, 0, '5.14'),
       (10, 2, 4, 257, '257.00'),
       (12, 1, 4, 10, '10.00');
-
-    INSERT INTO VOUCHER VALUES (1, 1), (2, -1), (3, 0);
-    -- ใบรับเข้า 2 ใบของ (SKU 100699, LOT L1, EXP 2027-06-30) ในคลัง Warehouse (Branch 0, WH 0)
-    INSERT INTO TRANS VALUES
-      (100, 1, 0, 0, '2026-12-01 09:00:00', 0, 1, 0, 0),
-      (101, 1, 0, 0, '2026-12-05 14:30:00', 0, 1, 0, 0),
-      -- ขาย/โอนออก 5 แผง
-      (102, 2, 0, 0, '2026-12-06 11:00:00', 0, 1, 0, 0),
-      -- เอกสารยกเลิก (FCANCEL=1) ต้องไม่นับ
-      (103, 1, 0, 0, '2026-12-06 12:00:00', 1, 1, 0, 0),
-      -- ใบแทนใบกำกับภาษี (FTaxInvoiceReplacement=1) ต้องไม่นับ
-      (104, 2, 0, 0, '2026-12-06 13:00:00', 0, 1, 1, 0),
-      -- สต็อกสาขา SRC (Branch 1, SYSWAREHOUSEID=0) ต้องไม่ปนเข้า Warehouse!
-      (105, 1, 1, 0, '2026-12-05 15:00:00', 0, 1, 0, 0),
-      -- LOT ที่ขายหมดแล้ว (รับ 10 ออก 10 = 0) ต้องไม่โผล่
-      (106, 1, 0, 0, '2026-12-01 10:00:00', 0, 1, 0, 0),
-      (107, 2, 0, 0, '2026-12-02 10:00:00', 0, 1, 0, 0);
-
-    INSERT INTO TRANDETAILITEM VALUES
-      (100, 10, 'L1', '2027-06-30', 10, 1),
-      (101, 10, 'L1', '2027-06-30', 15, 1),
-      (102, 10, 'L1', '2027-06-30', 5, 1),
-      (103, 10, 'L1', '2027-06-30', 999, 1),
-      (104, 10, 'L1', '2027-06-30', 50, 1),
-      (105, 10, 'L1', '2027-06-30', 500, 1),
-      (106, 10, 'LZERO', '2027-06-30', 10, 1),
-      (107, 10, 'LZERO', '2027-06-30', 10, 1);
   `);
 
   // 1) R05.106 SQL logic
@@ -565,45 +608,147 @@ test('ProMaxx SQL JOIN/WHERE/GROUP BY logic prevents cross-branch multiplication
   const costRes = transformR05105Rows(r105Rows);
   assert.deepEqual(costRes.costMap, { '100699__แผง': 5.14, '100699__กล่อง': 257 });
 
-  // 3) R14.102 SQL logic (single GROUP BY + pair-JOIN on SYSBRANCHID + SYSWAREHOUSEID)
-  const r14Rows = sqlite.prepare(`
-    SELECT
-      S.LATEST_IN_TRANDATE AS TRANDATE,
-      '30/06/2027' AS CF_EXPIREDATE_TEXT,
-      '05/12/2026' AS CF_TRANDATE,
-      RTRIM(W.NAME) AS CF_WAREHOUSE_NAME,
-      RTRIM(I.ITEMID) AS CF_ITEMID,
-      RTRIM(I.ITEMNAME) AS CF_ITEMNAME,
-      S.LOTNO AS CF_LOTNO,
-      (SELECT RTRIM(U.UNITNAME) FROM ITEMUNIT IU INNER JOIN UNITNAME U ON U.SYSUNITID = IU.SYSUNITID WHERE IU.SYSITEMID = I.SYSITEMID AND IU.MULTIPLE = 1 ORDER BY IU.SYSUNITID LIMIT 1) AS CF_UNITNAME,
-      CAST(S.NET_QTY AS TEXT) AS CF_QUANTITY
-    FROM (
-      SELECT H.SYSBRANCHID, H.SYSWAREHOUSEID, D.SYSITEMID, RTRIM(D.LOTNO) AS LOTNO, D.EXPIREDATE,
-             SUM(D.BASEQUANTITY * V.FSTOCKMAIN) AS NET_QTY,
-             MAX(CASE WHEN V.FSTOCKMAIN = 1 THEN H.TRANDATE END) AS LATEST_IN_TRANDATE
-      FROM TRANS H
-      INNER JOIN TRANDETAILITEM D ON H.SYSTRANNO = D.SYSTRANNO
-      INNER JOIN VOUCHER V ON H.SYSVOUCHERID = V.SYSVOUCHERID
-      INNER JOIN BRANCH B ON B.SYSBRANCHID = H.SYSBRANCHID
-      INNER JOIN WAREHOUSE W ON W.SYSWAREHOUSEID = H.SYSWAREHOUSEID AND W.SYSBRANCHID = H.SYSBRANCHID
-      INNER JOIN ITEMS I ON I.SYSITEMID = D.SYSITEMID
-      WHERE H.FTaxInvoiceReplacement = 0 AND H.FVoidTaxInvoice = 0
-        AND V.FSTOCKMAIN <> 0 AND D.FPROCESS = 1 AND H.FCANCEL = 0 AND H.FAPPROVE = 1
-        AND RTRIM(D.LOTNO) <> '' AND D.EXPIREDATE IS NOT NULL AND I.FUSED = 1
-        AND RTRIM(W.NAME) = 'Warehouse'
-      GROUP BY H.SYSBRANCHID, H.SYSWAREHOUSEID, D.SYSITEMID, RTRIM(D.LOTNO), D.EXPIREDATE
-      HAVING SUM(D.BASEQUANTITY * V.FSTOCKMAIN) <> 0
-         AND MAX(CASE WHEN V.FSTOCKMAIN = 1 THEN H.TRANDATE END) IS NOT NULL
-    ) S
-    INNER JOIN ITEMS I ON I.SYSITEMID = S.SYSITEMID
-    INNER JOIN WAREHOUSE W ON W.SYSWAREHOUSEID = S.SYSWAREHOUSEID AND W.SYSBRANCHID = S.SYSBRANCHID
-  `).all();
+  sqlite.close();
+});
 
-  // ต้องได้แค่ 1 แถว (ไม่ใช่ 2 แถวจากใบรับ 2 ใบ) และยอด = 10 + 15 - 5 = 20 (ไม่รวม SRC 500, ไม่รวมยกเลิก 999, ไม่รวมใบแทน 50, ไม่รวม LZERO)
-  assert.equal(r14Rows.length, 1);
-  assert.equal(r14Rows[0].CF_LOTNO, 'L1');
-  assert.equal(Number(r14Rows[0].CF_QUANTITY), 20);
-  assert.equal(r14Rows[0].TRANDATE, '2026-12-05 14:30:00');
+// รัน "ข้อความ SQL จริง" ของ buildR14102Sql บน SQLite — แปลงเฉพาะไวยากรณ์ T-SQL ที่ SQLite ไม่มี ไม่เขียนตรรกะ SQL ซ้ำเอง
+// SQLite เทียบข้อความแบบตรงตัวพิมพ์ จึงเห็นตัวสะกดแต่ละแบบแยกกันเหมือน GROUP BY ด้วย varbinary บน SQL Server
+function r14SqlForSqlite(sql) {
+  const out = sql
+    .replace(/CONVERT\(varchar\(19\), ([\w.]+), 120\)/g, "strftime('%Y-%m-%d %H:%M:%S', $1)")
+    .replace(/CONVERT\(char\(10\), ([\w.]+), 103\)/g, "strftime('%d/%m/%Y', $1)")
+    .replace(/CONVERT\(n?varchar\(\d+\), ([\w.]+)\)/g, 'CAST($1 AS TEXT)')
+    .replace(/CONVERT\(varbinary\(\d+\), (RTRIM\(D\.LOTNO\))\)/g, 'hex($1)')
+    .replace('SELECT TOP 1 ', 'SELECT ')
+    .replace(/(ORDER BY IU\.SYSUNITID)\n/, '$1 LIMIT 1\n');
+  assert.doesNotMatch(out, /CONVERT\(|\bTOP\b/, 'SQL มีไวยากรณ์ T-SQL ที่ตัวแปลงในเทสต์ยังไม่รู้จัก');
+  return out;
+}
+
+test('R14.102 SQL sends every (LOT, EXP) group so the Agent counts each LOT like R01.119', () => {
+  const sqlite = new DatabaseSync(':memory:');
+  sqlite.exec(`
+    CREATE TABLE ITEMS (SYSITEMID INT, ITEMID TEXT, ITEMNAME TEXT, FUSED INT);
+    CREATE TABLE ITEMUNIT (SYSITEMID INT, SYSUNITID INT, BASEMULTIPLE REAL, MULTIPLE REAL);
+    CREATE TABLE UNITNAME (SYSUNITID INT, UNITNAME TEXT);
+    CREATE TABLE BRANCH (SYSBRANCHID INT, NAME TEXT);
+    CREATE TABLE WAREHOUSE (SYSBRANCHID INT, SYSWAREHOUSEID INT, NAME TEXT);
+    CREATE TABLE VOUCHER (SYSVOUCHERID INT, FSTOCKMAIN INT);
+    CREATE TABLE TRANS (SYSTRANNO INT, SYSVOUCHERID INT, SYSBRANCHID INT, SYSWAREHOUSEID INT, TRANDATE TEXT, FCANCEL INT, FAPPROVE INT, FTaxInvoiceReplacement INT, FVoidTaxInvoice INT);
+    CREATE TABLE TRANDETAILITEM (SYSTRANNO INT, SYSITEMID INT, LOTNO TEXT, EXPIREDATE TEXT, BASEQUANTITY REAL, FPROCESS INT);
+
+    INSERT INTO BRANCH VALUES (0, 'อนิน สาขาแยกชากค้อ'), (1, 'SRC');
+    -- บทเรียนข้อ 5: ทั้ง 2 สาขามี SYSWAREHOUSEID = 0 แต่ชื่อคลังต่างกัน
+    INSERT INTO WAREHOUSE VALUES (0, 0, 'Warehouse'), (1, 0, 'SRC');
+    INSERT INTO VOUCHER VALUES (1, 1), (2, -1), (3, 0);
+    INSERT INTO UNITNAME VALUES (1, 'แผง'), (2, 'กล่อง'), (3, 'ขวด');
+    INSERT INTO ITEMS VALUES
+      (10, '100699', 'Rhinotapp', 1),
+      (20, '800412', 'OZP Mouth Spray', 1),
+      (21, '700129', 'Item 700129', 1),
+      (22, '300282', 'Item 300282', 1),
+      (13, '999002', 'Inactive Item', 0);
+    -- ส่งออกหน่วยฐาน (MULTIPLE = 1) ไม่ใช่หน่วยใหญ่
+    INSERT INTO ITEMUNIT VALUES (10, 1, 1, 1), (10, 2, 50, 50), (20, 3, 1, 1), (21, 3, 1, 1), (22, 2, 1, 1), (13, 1, 1, 1);
+  `);
+  const RECEIPT = 1;
+  const ISSUE = 2;
+  let no = 0;
+  const line = (date, voucher, item, lot, exp, qty, { branch = 0, cancel = 0, approve = 1, process = 1, replacement = 0, voided = 0 } = {}) => {
+    no += 1;
+    sqlite.prepare('INSERT INTO TRANS VALUES (?, ?, ?, 0, ?, ?, ?, ?, ?)').run(no, voucher, branch, date, cancel, approve, replacement, voided);
+    sqlite.prepare('INSERT INTO TRANDETAILITEM VALUES (?, ?, ?, ?, ?, ?)').run(no, item, lot, exp, qty, process);
+  };
+
+  // 100699 L1: รับ 2 ใบ จ่าย 1 ใบ = 10 + 15 − 5 = 20 · เอกสารยกเลิก / ใบแทน / คลังสาขา SRC ไม่นับ
+  line('2026-12-01 09:00:00', RECEIPT, 10, 'L1', '2027-06-30', 10);
+  line('2026-12-05 14:30:00', RECEIPT, 10, 'L1', '2027-06-30', 15);
+  line('2026-12-06 11:00:00', ISSUE, 10, 'L1', '2027-06-30', 5);
+  line('2026-12-06 12:00:00', RECEIPT, 10, 'L1', '2027-06-30', 999, { cancel: 1 });
+  line('2026-12-06 13:00:00', ISSUE, 10, 'L1', '2027-06-30', 50, { replacement: 1 });
+  line('2026-12-05 15:00:00', RECEIPT, 10, 'L1', '2027-06-30', 500, { branch: 1 });
+  // 100699 LZERO: รับ 10 จ่าย 10 = 0
+  line('2026-12-01 10:00:00', RECEIPT, 10, 'LZERO', '2027-06-30', 10);
+  line('2026-12-02 10:00:00', ISSUE, 10, 'LZERO', '2027-06-30', 10);
+
+  // 800412: ตัวสะกด c เล็ก / C ใหญ่ + บรรทัดไม่มี EXP (R01.119 ของ ProMaxx = 27 ตรงกับของจริง)
+  line('2026-03-06 15:29:12', RECEIPT, 20, 'B50OC002.LP01', '2028-02-14', 24);
+  line('2026-12-07 10:17:39', RECEIPT, 20, 'B50OC002.LP01', '2028-02-14', 24);
+  line('2026-07-27 16:26:58', RECEIPT, 20, 'B50Oc002.LP01', '2028-02-14', 24);
+  line('2026-04-01 10:00:00', ISSUE, 20, 'B50OC002.LP01 ', '2028-02-14', 60);
+  line('2026-08-01 10:00:00', ISSUE, 20, 'B50Oc002.LP01', '2028-02-14', 36);
+  line('2026-05-01 10:00:00', RECEIPT, 20, 'B50Oc002.LP01', null, 26);
+  line('2026-09-01 10:00:00', RECEIPT, 20, 'B50OC002.LP01', null, 70);
+  line('2026-06-01 10:00:00', ISSUE, 20, 'B50Oc002.LP01', null, 23);
+  line('2026-10-01 10:00:00', ISSUE, 20, 'B50OC002.LP01', null, 22);
+  // บรรทัดที่ต้องไม่ถูกนับ: ยังไม่อนุมัติ / เอกสารไม่กระทบสต็อก / ยังไม่ประมวลผล / ใบกำกับถูกยกเลิก / สินค้าเลิกใช้
+  line('2026-11-01 09:00:00', ISSUE, 20, 'B50OC002.LP01', '2028-02-14', 9, { approve: 0 });
+  line('2026-11-02 09:00:00', 3, 20, 'B50OC002.LP01', '2028-02-14', 9);
+  line('2026-11-03 09:00:00', ISSUE, 20, 'B50OC002.LP01', '2028-02-14', 9, { process: 0 });
+  line('2026-11-04 09:00:00', ISSUE, 20, 'B50OC002.LP01', '2028-02-14', 9, { voided: 1 });
+  line('2026-11-05 09:00:00', RECEIPT, 13, 'Z1', '2028-02-14', 9);
+
+  // 700129: LOT เดียว 2 EXP / รับ-จ่ายหมด / จ่ายไม่ใส่ EXP / LOT ก่อน SOP ไม่มี EXP / จ่ายด้วย LOT ที่ไม่เคยรับ / จ่ายไม่ใส่ LOT
+  line('2025-06-01 09:00:00', RECEIPT, 21, 'H046', '2028-08-01', 7000);
+  line('2025-07-01 09:00:00', RECEIPT, 21, 'H046', '2028-08-10', 310);
+  line('2024-03-01 09:00:00', RECEIPT, 21, '133772', '2029-07-31', 1755);
+  line('2024-04-01 09:00:00', ISSUE, 21, '133772', '2029-07-01', 1755);
+  line('2024-05-01 09:00:00', RECEIPT, 21, '104273', '2027-01-01', 20);
+  line('2024-06-01 09:00:00', ISSUE, 21, '104273', null, 20);
+  line('2023-01-01 09:00:00', RECEIPT, 21, 'OLD01', null, 40);
+  line('2025-02-10 09:00:00', ISSUE, 21, 'D384', '2027-05-01', 3058);
+  line('2023-06-01 09:00:00', ISSUE, 21, '', null, 500);
+  line('2023-06-02 09:00:00', ISSUE, 21, null, null, 7);
+
+  // 300282: จ่ายออกด้วย EXP ปีเพี้ยน 9456 = กลุ่มที่มีแต่ใบจ่าย
+  line('2024-07-01 09:00:00', RECEIPT, 22, 'NOLOT', '2027-01-01', 2444);
+  line('2025-01-01 09:00:00', ISSUE, 22, 'NOLOT', '9456-12-31', 1963);
+
+  const run = q => sqlite.prepare(r14SqlForSqlite(q.sql)).all(q.params).map(r => ({ ...r }));
+  const rows = run(buildR14102Sql({ warehouseName: 'Warehouse' }));
+  const groupOf = (sku, lot, exp) => {
+    const found = rows.filter(r => r.CF_ITEMID === sku && r.CF_LOTNO === lot && r.CF_EXPIREDATE_TEXT === exp);
+    assert.equal(found.length, 1, `ต้องมี 1 แถวของ ${sku} / ${lot} / ${exp}`);
+    return found[0];
+  };
+
+  // 1 แถว = 1 กลุ่ม (LOT สะกดตรงตัว, EXP) ครบทุกกลุ่ม: กลุ่มยอด 0 กลุ่มติดลบ และกลุ่มไม่มี EXP ก็ส่งมา
+  assert.equal(rows.length, 16);
+  assert.deepEqual(
+    rows.filter(r => r.CF_ITEMID === '800412').map(r => [r.CF_LOTNO, r.CF_EXPIREDATE_TEXT, Number(r.CF_QUANTITY)]).sort(),
+    [
+      ['B50OC002.LP01', '14/02/2028', -12],
+      ['B50OC002.LP01', null, 48],
+      ['B50Oc002.LP01', '14/02/2028', -12],
+      ['B50Oc002.LP01', null, 3],
+    ].sort(),
+  );
+  const upper = groupOf('800412', 'B50OC002.LP01', '14/02/2028');
+  assert.equal(upper.CF_IN_LINE_COUNT, 2);
+  assert.equal(upper.CF_FIRST_IN_TRANDATE, '2026-03-06 15:29:12');
+  assert.equal(upper.TRANDATE, '2026-12-07 10:17:39');
+  const outflowOnly = groupOf('300282', 'NOLOT', '31/12/9456');
+  assert.equal(outflowOnly.CF_IN_LINE_COUNT, 0);
+  assert.equal(outflowOnly.TRANDATE, null);
+  assert.equal(outflowOnly.CF_FIRST_IN_TRANDATE, null);
+  assert.equal(Number(outflowOnly.CF_QUANTITY), -1963);
+  assert.equal(Number(groupOf('100699', 'LZERO', '30/06/2027').CF_QUANTITY), 0);
+  assert.equal(groupOf('100699', 'L1', '30/06/2027').CF_UNITNAME, 'แผง');
+  assert.equal(rows.some(r => r.CF_ITEMID === '999002' || !r.CF_LOTNO), false);
+
+  // ค่ากรองสาขา (R14_SYSBRANCHID) ผูกเป็นพารามิเตอร์กับข้อความ SQL ชุดเดียวกับที่ allowlist
+  assert.deepEqual(run(buildR14102Sql({ warehouseName: 'Warehouse', sysBranchId: 0 })), rows);
+  assert.deepEqual(run(buildR14102Sql({ warehouseName: 'Warehouse', sysBranchId: 1 })), []);
+
+  const snap = transformR14102Rows(rows, {});
+  assert.deepEqual(snap.lotMap, {
+    '100699': [{ lot: 'L1', qty: 20, exp: '30/06/2027' }],
+    '300282': [{ lot: 'NOLOT', qty: 481, exp: '01/01/2027' }],
+    '700129': [{ lot: 'H046', qty: 7310, exp: '10/08/2028' }],
+    '800412': [{ lot: 'B50OC002.LP01', qty: 27, exp: '14/02/2028' }],
+  });
+  assert.deepEqual(Object.keys(snap.qrProducts).sort(), ['100699', '300282', '700129', '800412']);
+  assert.equal(snap.counts.warningCount, 0);
   sqlite.close();
 });
 

@@ -3,7 +3,8 @@ import { assertReadOnlySql } from './mssql-readonly.mjs';
 // SQL จริงถอดจากไฟล์รายงาน ProMaxx (.REP):
 //   - R05.106.REP -> Barcode + ชื่อสินค้า + หน่วย + ตัวคูณหน่วยฐาน (CF_BASEMULTIPLE)
 //   - R05.105.REP -> ราคาทุน (ITEMPRICELEVEL.LEVELNO = 4, ใช้คอลัมน์ FMLPRICE ตาม Col H ของรายงาน)
-//   - R14.102.REP -> สต็อกคงเหลือราย LOT+EXP เฉพาะคลังกลาง (Warehouse) หน่วยฐาน (BASEQUANTITY * FSTOCKMAIN)
+//   - R14.102.REP -> สต็อกคงเหลือราย LOT เฉพาะคลังกลาง (Warehouse) หน่วยฐาน (BASEQUANTITY * FSTOCKMAIN)
+//                    นับยอดต่อ LOT แบบ R01.119.REP + EXP จากใบรับล่าสุดที่มี EXP (ดู buildR14102Sql)
 //
 // หมายเหตุ:
 //   - ทุกคำสั่งต้องขึ้นต้นด้วย SELECT และผ่าน assertReadOnlySql() เสมอ
@@ -80,6 +81,14 @@ function escapeSqlLiteral(value) {
 // ใช้ derived table แทน CTE (WITH ...) เพื่อให้ขึ้นต้นด้วย SELECT ผ่าน assertReadOnlySql()
 // และยุบ correlated subquery เดิมของ R14.102.REP ให้เป็นการ GROUP BY รอบเดียว (เร็วกว่ามากบน SQL Server Express)
 // โดย JOIN WAREHOUSE ด้วยคู่คีย์ (SYSBRANCHID + SYSWAREHOUSEID) เสมอเพื่อกันแถวคูณข้ามสาขา
+//
+// นับยอดต่อ LOT แบบรายงาน R01.119 (ผู้ใช้ยืนยัน 10 ธ.ค. 2026): ProMaxx หักสต็อกต่อ LOT โดยไม่ดู EXP
+// และ R01.119.REP ไม่กรอง/ไม่แยกกลุ่มตาม EXP → ส่งกลุ่มย่อย (LOT สะกดตรงตัว, EXP) มา "ครบทุกกลุ่ม"
+// รวมบรรทัดที่ไม่มี EXP กลุ่มที่มีแต่ใบจ่าย และกลุ่มยอด 0 แล้วให้ transformR14102Rows รวมยอดต่อ LOT + เลือก EXP/ตัวสะกด
+// - จับกลุ่มด้วยไบต์ของ LOT (varbinary): collation ของฐานข้อมูลไม่สนตัวพิมพ์ ถ้าจับกลุ่มด้วยข้อความ SQL Server
+//   จะคืนตัวสะกดแบบใดก็ได้ในกลุ่ม → ส่งแต่ละตัวสะกดแยกมาให้เลือกตัวสะกดของใบรับแรกสุดแบบคงที่
+//   (LOTNO ยาวไม่เกิน 50 ตัวอักษร ตาม R01.119.REP char(50) = ไม่เกิน 100 ไบต์ ไม่ถูกตัดใน varbinary(200))
+// - CF_IN_LINE_COUNT = จำนวนบรรทัดใบรับในกลุ่ม (0 = มีแต่ใบจ่าย) · CF_FIRST_IN_TRANDATE = ใบรับแรกสุดของกลุ่ม
 export function buildR14102Sql({
   warehouseName = 'Warehouse',
   sysBranchId = null,
@@ -99,6 +108,8 @@ export function buildR14102Sql({
   CONVERT(varchar(19), S.LATEST_IN_TRANDATE, 120) AS TRANDATE,
   CONVERT(char(10), S.EXPIREDATE, 103) AS CF_EXPIREDATE_TEXT,
   CONVERT(char(10), S.LATEST_IN_TRANDATE, 103) AS CF_TRANDATE,
+  CONVERT(varchar(19), S.FIRST_IN_TRANDATE, 120) AS CF_FIRST_IN_TRANDATE,
+  S.IN_LINE_COUNT AS CF_IN_LINE_COUNT,
   S.SYSBRANCHID AS CF_SYSBRANCHID,
   S.SYSWAREHOUSEID AS CF_SYSWAREHOUSEID,
   RTRIM(W.NAME) AS CF_WAREHOUSE_NAME,
@@ -120,10 +131,12 @@ FROM (
     H.SYSBRANCHID,
     H.SYSWAREHOUSEID,
     D.SYSITEMID,
-    RTRIM(D.LOTNO) AS LOTNO,
+    MIN(RTRIM(D.LOTNO)) AS LOTNO,
     D.EXPIREDATE,
     SUM(D.BASEQUANTITY * V.FSTOCKMAIN) AS NET_QTY,
-    MAX(CASE WHEN V.FSTOCKMAIN = 1 THEN H.TRANDATE END) AS LATEST_IN_TRANDATE
+    MAX(CASE WHEN V.FSTOCKMAIN = 1 THEN H.TRANDATE END) AS LATEST_IN_TRANDATE,
+    MIN(CASE WHEN V.FSTOCKMAIN = 1 THEN H.TRANDATE END) AS FIRST_IN_TRANDATE,
+    SUM(CASE WHEN V.FSTOCKMAIN = 1 THEN 1 ELSE 0 END) AS IN_LINE_COUNT
   FROM TRANS H
   INNER JOIN TRANDETAILITEM D
     ON H.SYSTRANNO = D.SYSTRANNO
@@ -143,17 +156,14 @@ FROM (
     AND H.FCANCEL = 0
     AND H.FAPPROVE = 1
     AND RTRIM(D.LOTNO) <> ''
-    AND D.EXPIREDATE IS NOT NULL
     AND I.FUSED = 1
     AND RTRIM(W.NAME) = ${warehouseExpr}${branchClause}
   GROUP BY
     H.SYSBRANCHID,
     H.SYSWAREHOUSEID,
     D.SYSITEMID,
-    RTRIM(D.LOTNO),
+    CONVERT(varbinary(200), RTRIM(D.LOTNO)),
     D.EXPIREDATE
-  HAVING SUM(D.BASEQUANTITY * V.FSTOCKMAIN) <> 0
-     AND MAX(CASE WHEN V.FSTOCKMAIN = 1 THEN H.TRANDATE END) IS NOT NULL
 ) S
 INNER JOIN ITEMS I
   ON I.SYSITEMID = S.SYSITEMID

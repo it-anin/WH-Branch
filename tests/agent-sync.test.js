@@ -81,6 +81,8 @@ test('deriveAgentSyncState tracks waiting, running step, unresponsive timeout, c
   assert.equal(computeCooldownRemainingSec(baseNow - 15_000, baseNow, AGENT_SYNC_COOLDOWN_MS), 0);
 });
 
+// parity ครอบแถวรูปแบบไฟล์ R14.102.CSV (บรรทัดใบรับที่มี EXP ไม่มีตัวสะกดซ้อน) — กฎที่ Agent ตั้งใจคิดต่าง
+// จากปุ่มไฟล์สำรอง (รวมตัวพิมพ์เล็ก/ใหญ่ · แถวจาก SQL ที่ไม่มี EXP/มีแต่ใบจ่าย) อยู่ใน AGENTS.md Agent Pitfalls ข้อ 5, 7
 test('Agent transformR14102Rows matches web parseR14102Rows exactly on Warehouse data', () => {
   const factorMap = { '500704__ซอง': 1, '200066__หลอด': 1, '800412__ขวด': 1 };
   const sampleObjects = [

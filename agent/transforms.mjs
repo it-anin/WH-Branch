@@ -258,15 +258,6 @@ function createWarningCollector() {
   };
 }
 
-function setLatestCandidates(group, timestamp, exp) {
-  if (timestamp > group.latestTimestamp) {
-    group.latestTimestamp = timestamp;
-    group.expCandidates = new Set([exp]);
-    return;
-  }
-  if (timestamp === group.latestTimestamp) group.expCandidates.add(exp);
-}
-
 function lotValidation(group, lot, candidates) {
   if (!lot) return QR_VALIDATION.MISSING_LOT;
   if (group.hasInvalidTransactionDate) return QR_VALIDATION.INVALID_TRANDATE;
@@ -284,14 +275,76 @@ function countLots(map) {
   );
 }
 
+// แถวจาก SQL บอกจำนวนบรรทัดใบรับในกลุ่ม (CF_IN_LINE_COUNT, 0 = กลุ่มที่มีแต่ใบจ่าย)
+// แถวรูปแบบไฟล์ R14.102.CSV ไม่มีคอลัมน์นี้ และไฟล์พิมพ์เฉพาะบรรทัดใบรับ จึงนับเป็นใบรับทุกแถว
+function isReceiptRow(row) {
+  const count = row?.CF_IN_LINE_COUNT;
+  if (count === undefined || count === null || cleanText(count) === '') return true;
+  return Number(count) > 0;
+}
+
+// EXP ที่ไกลกว่าตามวันที่จริง (เทียบตัวอักษรไม่ได้: "31/12/2027" มากกว่า "01/03/2028")
+function laterExp(a, b) {
+  const ta = expiryParts(a)?.timestamp ?? Number.NEGATIVE_INFINITY;
+  const tb = expiryParts(b)?.timestamp ?? Number.NEGATIVE_INFINITY;
+  if (ta !== tb) return ta > tb ? a : b;
+  return a > b ? a : b;
+}
+
+function createLotGroup() {
+  return {
+    qty: 0,
+    firstReceiptBySpelling: new Map(), // ตัวสะกดที่มีใบรับ → เวลาใบรับแรกสุดของตัวสะกดนั้น
+    hasExpReceipt: false,
+    latestExpReceipt: Number.NEGATIVE_INFINITY,
+    expCandidates: new Set(),
+    hasInvalidTransactionDate: false,
+  };
+}
+
+function addReceipt(group, { lot, exp, receivedAt, firstReceivedAt }) {
+  if (receivedAt == null) group.hasInvalidTransactionDate = true;
+  const first = firstReceivedAt ?? Number.POSITIVE_INFINITY;
+  const known = group.firstReceiptBySpelling.get(lot);
+  if (known === undefined || first < known) group.firstReceiptBySpelling.set(lot, first);
+
+  if (!exp) return;
+  group.hasExpReceipt = true;
+  const at = receivedAt ?? Number.NEGATIVE_INFINITY;
+  if (at > group.latestExpReceipt) {
+    group.latestExpReceipt = at;
+    group.expCandidates = new Set([exp]);
+  } else if (at === group.latestExpReceipt) {
+    group.expCandidates.add(exp);
+  }
+}
+
+// ตัวสะกดของใบรับแรกสุด (เวลาเท่ากัน → รหัสอักขระน้อยสุด): ใบรับใหม่ไม่ทำให้ตัวสะกดเปลี่ยน
+function firstReceiptSpelling(group) {
+  let best = null;
+  for (const [lot, first] of group.firstReceiptBySpelling) {
+    if (best === null || first < best.first || (first === best.first && lot < best.lot)) {
+      best = { lot, first };
+    }
+  }
+  return best?.lot ?? '';
+}
+
+// ── R14.102: นับยอดต่อ LOT แบบรายงาน R01.119 (ผู้ใช้ยืนยัน 10 ธ.ค. 2026) ──
+// รับแถวกลุ่มย่อย (LOT สะกดตรงตัว, EXP) จาก buildR14102Sql แล้วรวมเป็น 1 รายการต่อ LOT:
+//   1) ยอด = ผลรวมทุกกลุ่มของ LOT รวมบรรทัดไม่มี EXP และกลุ่มที่มีแต่ใบจ่าย
+//      ตัวสะกดที่ต่างกันแค่ตัวพิมพ์เล็ก/ใหญ่ = LOT เดียวกัน (ฐานข้อมูล ProMaxx ไม่สนตัวพิมพ์ จึงหักสต็อกรวมกันอยู่แล้ว)
+//   2) ขึ้นหน้าแพ็ค/หน้า QR เฉพาะ LOT ที่ยอด > 0 และมีใบรับเข้าที่ระบุ EXP อย่างน้อย 1 บรรทัด (SOP รับสินค้า 2024)
+//      → LOT ก่อน SOP ที่ไม่เคยรับเข้าแบบมี EXP ไม่ขึ้น
+//   3) EXP = EXP ของใบรับล่าสุดที่ระบุ EXP (เวลาเท่ากันหลายค่า → หน้าแพ็คใช้ EXP ไกลสุด, หน้า QR แจ้ง exp_conflict)
+//      บรรทัดไม่มี EXP และกลุ่มที่มีแต่ใบจ่ายใช้หักยอดอย่างเดียว ไม่ใช้เลือก EXP และไม่ทำให้หน้า QR ขึ้น invalid_trandate
+//   4) ตัวสะกดของ LOT = ตัวสะกดของใบรับแรกสุด ใช้ตัวเดียวกันทั้ง lotMap และ qrProducts
+// ผลลัพธ์ไม่ขึ้นกับลำดับแถว · ปุ่มอัปไฟล์สำรองฝั่งเว็บ (src/r14QrHelpers.js) ยังคิดแบบเดิม ไม่รวมตัวพิมพ์เล็ก/ใหญ่
 export function transformR14102Rows(rows = [], factorMap = {}, { warehouseName = R14_WAREHOUSE_DEFAULT } = {}) {
   const targetWarehouse = cleanText(warehouseName) || R14_WAREHOUSE_DEFAULT;
   const safeRows = Array.isArray(rows) ? rows : [];
 
-  // Pass 1: Operational lotMap (กรองเฉพาะคลังเป้าหมายตามข้อตกลง และคง logic เดียวกับ parseLotRows)
-  const opTotals = new Map();
-  // Pass 2: QR products (คง logic เดียวกับ buildQrProducts ใน src/r14QrHelpers.js)
-  const qrGroupsBySku = new Map();
+  const lotGroupsBySku = new Map();
   const latestNames = new Map();
   const warningCollector = createWarningCollector();
   let warehouseRowCount = 0;
@@ -303,109 +356,82 @@ export function transformR14102Rows(rows = [], factorMap = {}, { warehouseName =
 
     const rowNum = index + 2;
     const sku = cleanText(row?.CF_ITEMID ?? row?.sku);
-    const lot = cleanText(row?.CF_LOTNO ?? row?.lot);
-    const unit = cleanText(row?.CF_UNITNAME ?? row?.unit);
-    const exp = cleanText(row?.CF_EXPIREDATE_TEXT ?? row?.exp);
-    const name = cleanText(row?.CF_ITEMNAME ?? row?.name);
-    const parsedQty = parseNumberStrict(row?.CF_QUANTITY ?? row?.qty);
-    const factor = factorFor(factorMap, sku, unit);
-
-    // 1) Operational lotMap (CF_TRANDATE ก่อนแล้ว fallback TRANDATE เหมือน detectOperationalColumns)
-    if (sku && lot) {
-      if (!opTotals.has(sku)) opTotals.set(sku, new Map());
-      const lots = opTotals.get(sku);
-      if (!lots.has(lot)) {
-        lots.set(lot, { qty: 0, exp: '', timestamp: Number.NEGATIVE_INFINITY });
-      }
-      const current = lots.get(lot);
-      current.qty += (parsedQty ?? 0) * factor;
-
-      const opDateRaw = row?.CF_TRANDATE ?? row?.TRANDATE ?? '';
-      const parsedOpTs = parseTransactionTimestamp(opDateRaw);
-      const opTs = parsedOpTs ?? Number.NEGATIVE_INFINITY;
-      if (exp && opTs >= current.timestamp) {
-        current.exp = exp;
-        current.timestamp = opTs;
-      }
-    }
-
-    // 2) QR products (ใช้ TRANDATE ที่มีเวลาเต็ม)
     if (!sku) {
       warningCollector.add('missing_sku', { row: rowNum });
       return;
     }
+    const parsedQty = parseNumberStrict(row?.CF_QUANTITY ?? row?.qty);
     if (parsedQty === null) {
       warningCollector.add('invalid_qty', { row: rowNum, sku });
       return;
     }
-    const parsedQrTs = parseTransactionTimestamp(row?.TRANDATE);
-    const qrTs = parsedQrTs ?? Number.NEGATIVE_INFINITY;
 
-    if (!qrGroupsBySku.has(sku)) qrGroupsBySku.set(sku, new Map());
-    const groupsByLot = qrGroupsBySku.get(sku);
-    if (!groupsByLot.has(lot)) {
-      groupsByLot.set(lot, {
-        qty: 0,
-        latestTimestamp: Number.NEGATIVE_INFINITY,
-        expCandidates: new Set(),
-        hasInvalidTransactionDate: false,
-      });
-    }
-    const group = groupsByLot.get(lot);
-    group.qty += parsedQty * factor;
-    if (parsedQrTs == null) group.hasInvalidTransactionDate = true;
-    setLatestCandidates(group, qrTs, exp);
+    const lot = cleanText(row?.CF_LOTNO ?? row?.lot);
+    const unit = cleanText(row?.CF_UNITNAME ?? row?.unit);
+    if (!lotGroupsBySku.has(sku)) lotGroupsBySku.set(sku, new Map());
+    const groups = lotGroupsBySku.get(sku);
+    const lotKey = lot.toUpperCase();
+    if (!groups.has(lotKey)) groups.set(lotKey, createLotGroup());
+    const group = groups.get(lotKey);
+    group.qty += parsedQty * factorFor(factorMap, sku, unit);
 
+    if (!isReceiptRow(row)) return; // กลุ่มที่มีแต่ใบจ่าย: หักยอดอย่างเดียว
+
+    const receivedRaw = row?.TRANDATE ?? row?.CF_TRANDATE;
+    const receivedAt = parseTransactionTimestamp(receivedRaw);
+    addReceipt(group, {
+      lot,
+      exp: cleanText(row?.CF_EXPIREDATE_TEXT ?? row?.exp),
+      receivedAt,
+      firstReceivedAt: parseTransactionTimestamp(row?.CF_FIRST_IN_TRANDATE ?? receivedRaw),
+    });
+
+    const name = cleanText(row?.CF_ITEMNAME ?? row?.name);
+    const nameAt = receivedAt ?? Number.NEGATIVE_INFINITY;
     const currentName = latestNames.get(sku);
     if (
       !currentName
-      || qrTs > currentName.timestamp
-      || (qrTs === currentName.timestamp && name)
+      || nameAt > currentName.timestamp
+      || (nameAt === currentName.timestamp && name)
     ) {
-      latestNames.set(sku, { name, timestamp: qrTs });
+      latestNames.set(sku, { name, timestamp: nameAt });
     }
   });
 
   const lotMap = {};
-  for (const sku of [...opTotals.keys()].sort()) {
-    const lots = opTotals.get(sku);
-    for (const lot of [...lots.keys()].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))) {
-      const entry = lots.get(lot);
-      if (!(entry.qty > 0)) continue;
-      if (!lotMap[sku]) lotMap[sku] = [];
-      lotMap[sku].push({
-        lot,
-        qty: entry.qty,
-        ...(entry.exp ? { exp: entry.exp } : {}),
-      });
-    }
-  }
-
   const qrProducts = {};
-  for (const sku of [...qrGroupsBySku.keys()].sort()) {
-    const groupsByLot = qrGroupsBySku.get(sku);
+  for (const sku of [...lotGroupsBySku.keys()].sort()) {
+    const shown = [];
+    for (const group of lotGroupsBySku.get(sku).values()) {
+      if (group.qty > 0 && group.hasExpReceipt) shown.push({ lot: firstReceiptSpelling(group), group });
+    }
+    if (!shown.length) continue;
+    shown.sort((a, b) => a.lot.localeCompare(b.lot, undefined, { numeric: true }));
+
     const lots = [];
-    groupsByLot.forEach((group, lot) => {
-      if (!(group.qty > 0)) return;
+    const qrLots = [];
+    for (const { lot, group } of shown) {
       const candidates = [...group.expCandidates].sort((a, b) => a.localeCompare(b));
+      if (lot) {
+        const exp = candidates.reduce(laterExp, '');
+        lots.push({ lot, qty: group.qty, ...(exp ? { exp } : {}) });
+      }
       const validation = lotValidation(group, lot, candidates);
-      const exp = candidates.length === 1 ? candidates[0] : '';
-      lots.push({
+      qrLots.push({
         lot,
-        exp,
+        exp: candidates.length === 1 ? candidates[0] : '',
         validation,
         ...(validation === QR_VALIDATION.EXP_CONFLICT ? { expCandidates: candidates } : {}),
       });
       if (validation !== QR_VALIDATION.VALID) {
         warningCollector.add(validation, { sku, lot, expCandidates: candidates });
       }
-    });
-    if (!lots.length) continue;
+    }
+    if (lots.length) lotMap[sku] = lots;
 
-    lots.sort((a, b) => a.lot.localeCompare(b.lot, undefined, { numeric: true }));
     const name = latestNames.get(sku)?.name || '';
     if (!name) warningCollector.add('missing_name', { sku });
-    qrProducts[sku] = { sku, name, lots };
+    qrProducts[sku] = { sku, name, lots: qrLots };
   }
 
   const warningResult = warningCollector.result();
