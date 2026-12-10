@@ -685,7 +685,7 @@ export default function PackScanC({ boxes, setBoxes, activeBoxId, setActiveBoxId
       } else if (err?.code === 'box-branch-box-closed') {
         showToast('⚠ ลังนี้ถูกปิดแล้ว · กรุณาเปิดลังใหม่', 'error');
       } else {
-        showToast('⚠ ล็อกสาขาของลังไม่สำเร็จ · กรุณาสแกนใหม่', 'error');
+        showToast('⚠ กรุณาสแกนใหม่', 'error');
       }
       return false;
     }
