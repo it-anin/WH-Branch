@@ -1,7 +1,9 @@
 // 2D Chibi Fantasy Guild avatar metadata, sprite sheets & movement helpers for PackerDashboard
-// ภาพเดี่ยว: 256×256 RGBA (ระดับฝ่าเท้า footPad=10px, topPad≈15px เท่ากันทุกตัว)
-// Sprite Sheet ท่าเดิน: 768×256 RGBA (3 เฟรม: front_idle, front_w1, front_w2)
-//   และรองรับอัปเกรดเป็น 1536×256 RGBA (6 เฟรม: + back_idle, back_w1, back_w2) อัตโนมัติโดยไม่ต้องแก้โค้ด
+// ภาพเดี่ยว (Idle + การ์ดรายคน): 256×256 RGBA (footPad=10px, topPad≈15px เท่ากันทุกตัว)
+// Sprite Sheet ท่าเดิน (รองรับ 3 รูปแบบอัตโนมัติโดยไม่ต้องแก้โค้ด):
+//   - 768×256  (3 cols × 1 row): 3-frame puppet sheet [idle, stride_A, stride_B] → เล่นวน 4 จังหวะ [1,0,2,0]
+//   - 2048×256 (8 cols × 1 row): 8-frame front walk sheet [0..7] → เล่น 12–16 FPS
+//   - 2048×512 (8 cols × 2 rows): 2-direction 8-frame sheet (row 0 = front 0..7, row 1 = back 0..7)
 
 export const PACKER_COLORS = [
   '#e8692b', // EMP-01 มุก — Amber Orange
@@ -80,7 +82,7 @@ export const CHIBI_SPRITE_METRICS = {
   topPadRatio: 15 / 256,
 };
 
-// 4-beat RPG walk cycle: STRIDE A → IDLE → STRIDE B → IDLE
+// 4-beat fallback sequence for 3-frame puppet sheets: STRIDE A → IDLE → STRIDE B → IDLE
 export const WALK_FRAME_SEQUENCE = [1, 0, 2, 0];
 
 export const ALL_CHIBI_SRCS = [
@@ -149,15 +151,79 @@ export function computeWalkSpeed(totalDistancePx) {
 }
 
 /**
- * เลือกช่องเฟรม (0-based) จาก Sprite Sheet (รองรับทั้ง 3 เฟรมหน้าอย่างเดียว และ 6 เฟรมหน้า+หลัง)
+ * อ่านโครงสร้างตารางของ Sprite Sheet จากขนาดภาพจริง (frameSize = 256)
+ * - 2048×512 → { cols: 8, rows: 2, cycleLength: 8, isEightFrame: true, hasBackRow: true }
+ * - 2048×256 → { cols: 8, rows: 1, cycleLength: 8, isEightFrame: true, hasBackRow: false }
+ * - 768×256  → { cols: 3, rows: 1, cycleLength: 4, isEightFrame: false, hasBackRow: false }
+ */
+export function inspectSpriteSheetGrid(naturalWidth, naturalHeight, frameSize = CHIBI_SPRITE_METRICS.canvasSize) {
+  const w = Math.max(0, Number(naturalWidth) || 0);
+  const h = Math.max(0, Number(naturalHeight) || 0);
+  if (w < frameSize || h < frameSize) {
+    return { cols: 1, rows: 1, cycleLength: 1, isEightFrame: false, hasBackRow: false };
+  }
+  const cols = Math.max(1, Math.floor(w / frameSize));
+  const rows = Math.max(1, Math.floor(h / frameSize));
+  const isEightFrame = cols >= 8;
+  const hasBackRow = (isEightFrame && rows >= 2) || (cols >= 6 && cols < 8);
+  const cycleLength = isEightFrame ? 8 : (cols >= 3 ? WALK_FRAME_SEQUENCE.length : 1);
+  return { cols, rows, cycleLength, isEightFrame, hasBackRow };
+}
+
+/**
+ * คำนวณระยะเวลาต่อเฟรม (ms) ตามสปีดเดิน:
+ * - แผ่น 8 เฟรม: 12–16 FPS (~62–84ms/เฟรม, 1 รอบเดิน 8 เฟรม = ~0.50–0.67 วินาที)
+ * - แผ่น 3 เฟรมเดิม (4 จังหวะ): ~105–155ms/เฟรม
+ */
+export function computeWalkStepIntervalMs(walkSpeed, isEightFrame = false) {
+  const sp = Math.max(80, Number(walkSpeed) || 160);
+  if (isEightFrame) {
+    const ratio = Math.max(0, Math.min(1, (sp - 140) / (240 - 140)));
+    return Math.round(84 - ratio * 22); // 84ms (~12fps) at 140px/s → 62ms (~16fps) at 240px/s
+  }
+  return Math.max(105, Math.min(155, Math.round(19500 / sp)));
+}
+
+/**
+ * ตรวจว่าจังหวะเฟรมปัจจุบันเป็นจังหวะเท้าเหยียบพื้น (Contact) สำหรับปล่อยฝุ่นเดินหรือไม่
+ * - 8 เฟรม: เฟรม 0 (Contact ขวา) และเฟรม 4 (Contact ซ้าย)
+ * - 3 เฟรม (4 จังหวะ): จังหวะ 1 และ 3
+ */
+export function isFootstepContactBeat(walkCycleIdx, isEightFrame = false) {
+  if (isEightFrame) {
+    const idx = ((walkCycleIdx % 8) + 8) % 8;
+    return idx === 0 || idx === 4;
+  }
+  const idx = ((walkCycleIdx % 4) + 4) % 4;
+  return idx === 1 || idx === 3;
+}
+
+/**
+ * เลือกพิกัดช่อง (col, row) บน Sprite Sheet 2 มิติ (รองรับทั้ง 3 เฟรม, 6 เฟรม, 8×1 และ 8×2)
+ * คืน useIdlePortrait: true เมื่อยืนนิ่งและแผ่นเดินเป็นแบบ walk-only 8 เฟรม (ให้ใช้ภาพ emp-XX.png ต้นฉบับ)
+ */
+export function selectSpriteFrameCoord({ walking, walkCycleIdx = 0, walkingNorth = false, cols = 3, rows = 1 }) {
+  const isEightFrame = cols >= 8;
+  if (!walking) {
+    return { col: 0, row: 0, useIdlePortrait: isEightFrame };
+  }
+  if (isEightFrame) {
+    const col = ((walkCycleIdx % 8) + 8) % 8;
+    const row = walkingNorth && rows >= 2 ? 1 : 0;
+    return { col, row, useIdlePortrait: false };
+  }
+  const hasBackStrip = cols >= 6;
+  const baseOffset = walkingNorth && hasBackStrip ? 3 : 0;
+  if (cols < 3) return { col: 0, row: 0, useIdlePortrait: false };
+  const step = WALK_FRAME_SEQUENCE[((walkCycleIdx % WALK_FRAME_SEQUENCE.length) + WALK_FRAME_SEQUENCE.length) % WALK_FRAME_SEQUENCE.length];
+  return { col: baseOffset + step, row: 0, useIdlePortrait: false };
+}
+
+/**
+ * Legacy wrapper คืน 1D slot สำหรับความเข้ากันได้ย้อนหลังของเทสเดิม
  */
 export function selectSpriteFrameSlot({ walking, walkCycleIdx = 0, walkingNorth = false, totalFrames = 3 }) {
-  const hasBackRow = totalFrames >= 6;
-  const baseOffset = walking && walkingNorth && hasBackRow ? 3 : 0;
-  if (!walking) return 0;
-  if (totalFrames < 3) return 0;
-  const step = WALK_FRAME_SEQUENCE[((walkCycleIdx % WALK_FRAME_SEQUENCE.length) + WALK_FRAME_SEQUENCE.length) % WALK_FRAME_SEQUENCE.length];
-  return baseOffset + step;
+  return selectSpriteFrameCoord({ walking, walkCycleIdx, walkingNorth, cols: totalFrames, rows: 1 }).col;
 }
 
 /**
@@ -178,7 +244,6 @@ export function computeOutsideZoneSlotOffset(indexInZone, countInZone, zoneWidth
 export function resolveNamePillLayout(pills, { pillHeight = 19, gapY = 3, minY = 13 } = {}) {
   const placed = [];
   const result = new Map();
-  // จัดเรียงจากตัวล่างขึ้นบนเพื่อให้คนหน้าคุมตำแหน่งฐาน และคนด้านหลังขยับหลบขึ้นบนอย่างเป็นธรรมชาติ
   const sorted = [...pills].sort((a, b) => b.y - a.y || a.x - b.x);
 
   for (const item of sorted) {
@@ -193,7 +258,6 @@ export function resolveNamePillLayout(pills, { pillHeight = 19, gapY = 3, minY =
       if (!clash) break;
       const lifted = clash.y - (pillHeight + gapY);
       if (lifted < minY) {
-        // ถ้ายกขึ้นชนขอบบนแล้ว ให้ขยับลงใต้ชนแทนเพื่อยังอ่านชัด
         y = clash.y + (pillHeight + gapY);
         break;
       }

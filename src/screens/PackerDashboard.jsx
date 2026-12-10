@@ -9,10 +9,13 @@ import {
   computeChibiSpriteRect,
   computeOutsideZoneSlotOffset,
   computeWalkSpeed,
+  computeWalkStepIntervalMs,
   getPackerAvatar,
+  inspectSpriteSheetGrid,
+  isFootstepContactBeat,
   isPackerComplete,
   resolveNamePillLayout,
-  selectSpriteFrameSlot,
+  selectSpriteFrameCoord,
 } from '../packerAvatars.js';
 
 const extractZone = (loc) => {
@@ -311,19 +314,34 @@ if (typeof Image !== 'undefined') {
 }
 
 function getChibiSpriteSource(avatarSrc, sheetSrc) {
+  const rawPortrait = chibiImageCache[avatarSrc] || chibiImageCache[DEFAULT_AVATAR_SRC];
+  const fallbackPortrait = chibiImageCache[DEFAULT_AVATAR_SRC];
+  const portraitImg = (rawPortrait && rawPortrait.complete && rawPortrait.naturalWidth > 0)
+    ? rawPortrait
+    : (fallbackPortrait && fallbackPortrait.complete && fallbackPortrait.naturalWidth > 0 ? fallbackPortrait : null);
+
   const sheet = chibiSheetCache[sheetSrc] || chibiSheetCache[DEFAULT_SHEET_SRC];
-  if (sheet && sheet.complete && sheet.naturalWidth >= CHIBI_SPRITE_METRICS.canvasSize && sheet.naturalHeight > 0) {
-    const frameSize = sheet.naturalHeight;
-    const totalFrames = Math.max(1, Math.floor(sheet.naturalWidth / frameSize));
-    return { img: sheet, frameW: frameSize, frameH: sheet.naturalHeight, totalFrames };
+  if (sheet && sheet.complete && sheet.naturalWidth >= CHIBI_SPRITE_METRICS.canvasSize && sheet.naturalHeight >= CHIBI_SPRITE_METRICS.canvasSize) {
+    const frameSize = CHIBI_SPRITE_METRICS.canvasSize;
+    const grid = inspectSpriteSheetGrid(sheet.naturalWidth, sheet.naturalHeight, frameSize);
+    return {
+      sheetImg: sheet,
+      portraitImg,
+      frameSize,
+      ...grid,
+    };
   }
-  const portrait = chibiImageCache[avatarSrc] || chibiImageCache[DEFAULT_AVATAR_SRC];
-  if (portrait && portrait.complete && portrait.naturalWidth > 0) {
-    return { img: portrait, frameW: portrait.naturalWidth, frameH: portrait.naturalHeight, totalFrames: 1 };
-  }
-  const fallback = chibiImageCache[DEFAULT_AVATAR_SRC];
-  if (fallback && fallback.complete && fallback.naturalWidth > 0) {
-    return { img: fallback, frameW: fallback.naturalWidth, frameH: fallback.naturalHeight, totalFrames: 1 };
+  if (portraitImg) {
+    return {
+      sheetImg: portraitImg,
+      portraitImg,
+      frameSize: portraitImg.naturalWidth,
+      cols: 1,
+      rows: 1,
+      cycleLength: 1,
+      isEightFrame: false,
+      hasBackRow: false,
+    };
   }
   return null;
 }
@@ -499,12 +517,20 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
       sx = 1 - arc * 0.04;
       sy = 1 + arc * 0.05;
     } else if (walking) {
-      // เดินพร้อมเฟรมก้าวขาจริง + เด้งเบา ๆ ให้ดูนุ่มเป็นธรรมชาติ
-      hop = Math.abs(Math.sin(ch.walkPhase)) * 3.0;
-      tilt = Math.sin(ch.walkPhase) * 0.04;
-      const squash = Math.cos(ch.walkPhase * 2) * 0.024;
-      sx = 1 + squash;
-      sy = 1 - squash;
+      if (sprite?.isEightFrame) {
+        // แผ่น 8 เฟรม AI วาดจังหวะขึ้น-ลงและเอียงตัวมาในภาพแล้ว → ปิดการเด้งซ้ำซ้อนบน Canvas
+        hop = 0;
+        tilt = 0;
+        sx = 1;
+        sy = 1;
+      } else {
+        // แผ่น 3 เฟรม puppet → คงเด้งเบา ๆ ให้ดูนุ่มเป็นธรรมชาติ
+        hop = Math.abs(Math.sin(ch.walkPhase)) * 3.0;
+        tilt = Math.sin(ch.walkPhase) * 0.04;
+        const squash = Math.cos(ch.walkPhase * 2) * 0.024;
+        sx = 1 + squash;
+        sy = 1 - squash;
+      }
     } else {
       const breath = Math.sin(t * 0.0024 + ch.idlePhase);
       sx = 1 - breath * 0.012;
@@ -522,8 +548,11 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
     }
   }
 
-  // เงาใต้ฝ่าเท้า — ย่อเบา ๆ ตามความสูงตอนก้าว/กระโดด
-  const shadowScale = Math.max(0.68, 1 - hop / 28);
+  // เงาใต้ฝ่าเท้า — ย่อเบา ๆ ตามจังหวะก้าว/กระโดด
+  const eightFrameLift = (walking && sprite?.isEightFrame && !reducedMotion)
+    ? Math.abs(Math.sin((ch.walkCycleIdx * Math.PI) / 4)) * 2.8
+    : 0;
+  const shadowScale = Math.max(0.68, 1 - (hop + eightFrameLift) / 28);
   ctx.save();
   ctx.fillStyle = 'rgba(58, 38, 16, 0.21)';
   ctx.beginPath();
@@ -539,17 +568,22 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
   ctx.rotate(tilt);
   ctx.scale(dirSign * sx, sy);
   if (sprite) {
-    const slot = selectSpriteFrameSlot({
+    const coord = selectSpriteFrameCoord({
       walking: walking && !reducedMotion,
       walkCycleIdx: ch.walkCycleIdx,
       walkingNorth: ch.walkingNorth,
-      totalFrames: sprite.totalFrames,
+      cols: sprite.cols,
+      rows: sprite.rows,
     });
-    ctx.drawImage(
-      sprite.img,
-      slot * sprite.frameW, 0, sprite.frameW, sprite.frameH,
-      localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH
-    );
+    if (coord.useIdlePortrait && sprite.portraitImg) {
+      ctx.drawImage(sprite.portraitImg, localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH);
+    } else {
+      ctx.drawImage(
+        sprite.sheetImg,
+        coord.col * sprite.frameSize, coord.row * sprite.frameSize, sprite.frameSize, sprite.frameSize,
+        localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH
+      );
+    }
   } else {
     drawSoftFallbackChibi(ctx, ch, localRect);
   }
@@ -1077,13 +1111,16 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
             if (Math.abs(dx) > 2) setFacing(ch, dx > 0 ? 1 : -1, true);
             ch.walkingNorth = dy < 0 && Math.abs(dy) >= Math.abs(dx);
 
-            const stepInterval = Math.max(105, Math.min(155, 19500 / (ch.walkSpeed || 160)));
-            ch.walkPhase += (dt / stepInterval) * (Math.PI / 2);
+            const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc);
+            const isEightFrame = Boolean(sprite?.isEightFrame);
+            const cycleLen = sprite?.cycleLength || 4;
+            const stepInterval = computeWalkStepIntervalMs(ch.walkSpeed || 160, isEightFrame);
+            ch.walkPhase += (dt / stepInterval) * (Math.PI / (isEightFrame ? 4 : 2));
             ch.walkStepT += dt;
             if (ch.walkStepT >= stepInterval) {
               ch.walkStepT -= stepInterval;
-              ch.walkCycleIdx = (ch.walkCycleIdx + 1) % 4;
-              if (!reducedMotion && (ch.walkCycleIdx === 1 || ch.walkCycleIdx === 3)) {
+              ch.walkCycleIdx = (ch.walkCycleIdx + 1) % cycleLen;
+              if (!reducedMotion && isFootstepContactBeat(ch.walkCycleIdx, isEightFrame)) {
                 particles.push({
                   kind: 'dust',
                   x: ch.x - (dx / dist) * 5 + (Math.random() - 0.5) * 4,

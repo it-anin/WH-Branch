@@ -17,8 +17,8 @@ public/characters/chibi/
 ├── emp-05.png      # กิฟ — Amethyst (#7c52c7) · หมวกเบเรต์ขนนก + คทาคริสตัลสแกน
 ├── emp-06.png      # อาย — Frost Teal (#1b8a99) · หมวกนักสำรวจติดก๊อกเกิล + โพชันน้ำแข็ง
 ├── apprentice.png  # ตัวสำรองอัตโนมัติสำหรับพนักงานใหม่ (EMP-07+) · โทน Honey Gold + คลิปบอร์ด
-└── sheets/         # Sprite Sheet ท่าเดิน: 768×256 RGBA (3 เฟรม: idle, stride_A, stride_B)
-    ├── emp-01.png .. emp-06.png  # รองรับอัปเกรดเป็น 1536×256 (6 เฟรมเพิ่มมุมหันหลัง) อัตโนมัติ
+└── sheets/         # Sprite Sheet ท่าเดิน (รองรับ 3 ขนาดอัตโนมัติ):
+    ├── emp-01.png .. emp-06.png  # 768×256 (3×1 puppet) | 2048×256 (8×1 front) | 2048×512 (8×2 front+back)
     └── apprentice.png
 ```
 

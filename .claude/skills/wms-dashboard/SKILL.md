@@ -29,7 +29,10 @@ description: Use when touching src/screens/PackerDashboard.jsx or src/packerAvat
   - สปีดปรับอัตโนมัติตามระยะทาง (`computeWalkSpeed`: `140–240 px/s` ข้ามคลังถึงใน ~3.5–4 วินาที) · เดินตรงขึ้น-ลงในทางเดินเดียวกันได้เมื่อเปลี่ยนเชลฟ์ในทางเดินเดิม (`sameIndoorAisle`); เปลี่ยนทางเดินเดิน L-path ผ่านทางเดินหลัก; โซนนอกอาคารเดินผ่านประตู
   - หลบซ้อนอัตโนมัติ: กระจายยืนเรียงข้างกันเมื่อหลายคนอยู่โซนนอกอาคารเดียวกัน (`computeOutsideZoneSlotOffset`) + ยกหลบป้ายชื่อแคปซูลไม่ให้ทับกัน (`resolveNamePillLayout`)
 - **ตัวละคร 2D Chibi & แอนิเมชัน (`src/packerAvatars.js` + `public/characters/chibi/`):**
-  - ข้อมูลสี 6+2 สีไม่ซ้ำ (`PACKER_COLORS`), ภาพเดี่ยว (`256×256` ใช้บนการ์ด) และ Sprite Sheet ท่าเดิน (`public/characters/chibi/sheets/*.png`, `768×256` 3 เฟรม `front_idle / stride_A / stride_B` — และรองรับอัปเกรดเป็น `1536×256` 6 เฟรมเพิ่มมุมหันหลังอัตโนมัติผ่าน `selectSpriteFrameSlot`) อยู่ที่ [`src/packerAvatars.js`](src/packerAvatars.js)
+  - ข้อมูลสี 6+2 สีไม่ซ้ำ (`PACKER_COLORS`), ภาพเดี่ยว (`256×256` ใช้เป็นท่ายืน + บนการ์ด) และ Sprite Sheet ท่าเดิน (`public/characters/chibi/sheets/*.png`) รองรับอัตโนมัติ 3 รูปแบบผ่าน `inspectSpriteSheetGrid` + `selectSpriteFrameCoord`:
+    - `768×256` (3×1 puppet): เล่นวน 4 จังหวะ `[1,0,2,0]`
+    - `2048×256` (8×1 front walk): เล่น 8 เฟรมที่ 12–16 FPS (`62–84ms/เฟรม`) ปิดการเด้งซ้ำซ้อนบน Canvas + ปล่อยฝุ่นที่เฟรม 0 และ 4
+    - `2048×512` (8×2 front + back walk): แถว 0 หันหน้า 8 เฟรม · แถว 1 หันหลัง 8 เฟรม (ใช้เมื่อเดินขึ้นเหนือ `walkingNorth`)
   - 2-Stage Scan Feedback: ตอนออกเดินแสดงแท็กจุดหมาย `→ B85` + ไฮไลต์เบย์ทันที · พอเดินถึงเชลฟ์แล้วจึงกระโดดหยิบของ (`pickHop`) พร้อมเด้งขวดยา `+1/+2/+3` สะสมและประกายดาวเวท 4 แฉก (ถ้าอยู่เชลฟ์เดิมอยู่แล้วเด้งทันที)
   - ตอนว่าง (Idle): หายใจเบา ๆ + โยกเอียงละมุน (`±1.2°`) โดยยืนนิ่งที่เชลฟ์เดิม (พลิกซ้าย-ขวาเฉพาะเวลาเดิน/ถึงเชลฟ์ด้วย Elastic Turn Pop ~160ms ไม่บีบผ่าน 0 จึงไม่กระพริบ) · ตอนเพิ่งแพ็คครบ 100%: กระโดดดีใจ 2 จังหวะพร้อมดาวทองกระจาย 1 รอบ แล้วลอยมงกุฎทองค้างไว้ (เคารพ `prefers-reduced-motion`)
   - ระหว่างรอภาพ PNG โหลดเสร็จ ใช้ `drawSoftFallbackChibi` (ภาพร่าง 2D นุ่ม ๆ ไม่ใช่ 8-bit pixel)

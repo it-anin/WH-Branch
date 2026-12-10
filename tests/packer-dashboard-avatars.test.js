@@ -14,9 +14,13 @@ import {
   computeChibiSpriteRect,
   computeOutsideZoneSlotOffset,
   computeWalkSpeed,
+  computeWalkStepIntervalMs,
   getPackerAvatar,
+  inspectSpriteSheetGrid,
+  isFootstepContactBeat,
   isPackerComplete,
   resolveNamePillLayout,
+  selectSpriteFrameCoord,
   selectSpriteFrameSlot,
 } from '../src/packerAvatars.js';
 
@@ -96,23 +100,63 @@ test('computeWalkSpeed adapts cleanly between 140 px/s (short) and 240 px/s (cro
   assert.equal(computeWalkSpeed(1500), 240);
 });
 
-test('selectSpriteFrameSlot cycles 4-beat walk sequence and automatically unlocks back row on 6-frame sheets', () => {
-  // Idle always uses front_idle (slot 0)
-  assert.equal(selectSpriteFrameSlot({ walking: false, walkCycleIdx: 1, walkingNorth: true, totalFrames: 6 }), 0);
-  // 3-frame front sheet: [1, 0, 2, 0]
+test('inspectSpriteSheetGrid recognizes 3x1, 8x1, and 8x2 sprite sheet layouts', () => {
+  assert.deepEqual(inspectSpriteSheetGrid(768, 256), {
+    cols: 3, rows: 1, cycleLength: 4, isEightFrame: false, hasBackRow: false,
+  });
+  assert.deepEqual(inspectSpriteSheetGrid(2048, 256), {
+    cols: 8, rows: 1, cycleLength: 8, isEightFrame: true, hasBackRow: false,
+  });
+  assert.deepEqual(inspectSpriteSheetGrid(2048, 512), {
+    cols: 8, rows: 2, cycleLength: 8, isEightFrame: true, hasBackRow: true,
+  });
+});
+
+test('computeWalkStepIntervalMs runs 12-16 FPS for 8-frame sheets and 6-9 FPS for 3-frame sheets', () => {
+  assert.equal(computeWalkStepIntervalMs(140, true), 84);
+  assert.equal(computeWalkStepIntervalMs(240, true), 62);
+  const mid8 = computeWalkStepIntervalMs(190, true);
+  assert.ok(mid8 >= 70 && mid8 <= 76, `mid 8-frame interval should be ~73ms, got ${mid8}`);
+  assert.ok(computeWalkStepIntervalMs(140, false) >= 130);
+  assert.ok(computeWalkStepIntervalMs(240, false) <= 115);
+});
+
+test('isFootstepContactBeat emits dust on frames 0 & 4 for 8-frame sheets and 1 & 3 for 3-frame sheets', () => {
+  assert.deepEqual(
+    [0, 1, 2, 3, 4, 5, 6, 7].filter((i) => isFootstepContactBeat(i, true)),
+    [0, 4]
+  );
+  assert.deepEqual(
+    [0, 1, 2, 3].filter((i) => isFootstepContactBeat(i, false)),
+    [1, 3]
+  );
+});
+
+test('selectSpriteFrameCoord handles idle portrait, 3-frame fallback, 8x1 front, and 8x2 front+back', () => {
+  // 8-frame idle requests the crisp portrait image
+  assert.deepEqual(
+    selectSpriteFrameCoord({ walking: false, walkCycleIdx: 3, walkingNorth: true, cols: 8, rows: 2 }),
+    { col: 0, row: 0, useIdlePortrait: true }
+  );
+  // 8x2 walking South/East/West → row 0, cols 0..7
+  assert.deepEqual(
+    [0, 1, 2, 3, 4, 5, 6, 7].map((i) => selectSpriteFrameCoord({ walking: true, walkCycleIdx: i, walkingNorth: false, cols: 8, rows: 2 })),
+    [0, 1, 2, 3, 4, 5, 6, 7].map((col) => ({ col, row: 0, useIdlePortrait: false }))
+  );
+  // 8x2 walking North → row 1, cols 0..7
+  assert.deepEqual(
+    [0, 1, 2, 3, 4, 5, 6, 7].map((i) => selectSpriteFrameCoord({ walking: true, walkCycleIdx: i, walkingNorth: true, cols: 8, rows: 2 })),
+    [0, 1, 2, 3, 4, 5, 6, 7].map((col) => ({ col, row: 1, useIdlePortrait: false }))
+  );
+  // 8x1 walking North falls back cleanly to row 0
+  assert.deepEqual(
+    selectSpriteFrameCoord({ walking: true, walkCycleIdx: 5, walkingNorth: true, cols: 8, rows: 1 }),
+    { col: 5, row: 0, useIdlePortrait: false }
+  );
+  // Legacy 3-frame wrapper stays backward-compatible
   assert.deepEqual(
     [0, 1, 2, 3].map((idx) => selectSpriteFrameSlot({ walking: true, walkCycleIdx: idx, walkingNorth: false, totalFrames: 3 })),
     [1, 0, 2, 0]
-  );
-  // 3-frame sheet walking north falls back cleanly to front row
-  assert.deepEqual(
-    [0, 1, 2, 3].map((idx) => selectSpriteFrameSlot({ walking: true, walkCycleIdx: idx, walkingNorth: true, totalFrames: 3 })),
-    [1, 0, 2, 0]
-  );
-  // 6-frame sheet walking north automatically uses back slots [4, 3, 5, 3]
-  assert.deepEqual(
-    [0, 1, 2, 3].map((idx) => selectSpriteFrameSlot({ walking: true, walkCycleIdx: idx, walkingNorth: true, totalFrames: 6 })),
-    [4, 3, 5, 3]
   );
 });
 
@@ -127,16 +171,17 @@ test('computeOutsideZoneSlotOffset centers a lone packer and spreads multiple pa
 test('resolveNamePillLayout lifts overlapping name pills without moving non-overlapping pills', () => {
   const layout = resolveNamePillLayout([
     { code: 'EMP-01', x: 100, y: 120, width: 44 },
-    { code: 'EMP-02', x: 112, y: 122, width: 44 }, // overlaps horizontally & vertically
-    { code: 'EMP-03', x: 400, y: 120, width: 44 }, // far away — untouched
+    { code: 'EMP-02', x: 112, y: 122, width: 44 },
+    { code: 'EMP-03', x: 400, y: 120, width: 44 },
   ]);
   assert.equal(layout.get('EMP-03'), 120);
   const diff = Math.abs(layout.get('EMP-01') - layout.get('EMP-02'));
   assert.ok(diff >= 20, `overlapping pills should separate vertically by >=20px, got ${diff}`);
 });
 
-test('all chibi portrait PNGs (256x256) and walk sprite sheets (768x256 or 1536x256) are valid RGBA PNGs', () => {
+test('all chibi portrait PNGs (256x256) and walk sprite sheets (768x256, 2048x256, or 2048x512) are valid RGBA PNGs', () => {
   const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  const VALID_SHEET_DIMS = new Set(['768x256', '1536x256', '2048x256', '2048x512']);
   assert.equal(ALL_CHIBI_SRCS.length, 7);
   assert.equal(ALL_CHIBI_SHEET_SRCS.length, 7);
 
@@ -157,9 +202,15 @@ test('all chibi portrait PNGs (256x256) and walk sprite sheets (768x256 or 1536x
     assert.ok(buf.subarray(0, 8).equals(PNG_SIG), `Invalid PNG signature: ${sheetSrc}`);
     const w = buf.readUInt32BE(16);
     const h = buf.readUInt32BE(20);
-    assert.equal(h, CHIBI_SPRITE_METRICS.canvasSize, `${sheetSrc} height should be 256`);
-    assert.ok(w === 768 || w === 1536, `${sheetSrc} width should be 768 (3-frame) or 1536 (6-frame), got ${w}`);
+    assert.ok(VALID_SHEET_DIMS.has(`${w}x${h}`), `${sheetSrc} has unsupported sheet dimensions: ${w}x${h}`);
     assert.equal(buf[25], 6, `${sheetSrc} must be RGBA (colorType 6)`);
+  }
+
+  for (const [code, entry] of Object.entries(PACKER_AVATARS)) {
+    const filePath = path.join(PUBLIC_DIR, entry.sheetSrc.replace(/^\/+/, ''));
+    const buf = fs.readFileSync(filePath);
+    assert.equal(buf.readUInt32BE(16), 2048, `${code} walk sheet width should be 2048 (8 frames)`);
+    assert.equal(buf.readUInt32BE(20), 512, `${code} walk sheet height should be 512 (Front + Back rows)`);
   }
 
   for (const legacyDir of ['emp-01', 'emp-02', 'emp-03', 'lack']) {
