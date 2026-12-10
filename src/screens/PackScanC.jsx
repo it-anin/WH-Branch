@@ -946,8 +946,7 @@ export default function PackScanC({ boxes, setBoxes, activeBoxId, setActiveBoxId
                     padding: '10px 12px', marginBottom: 12, color: '#7b5300',
                     fontFamily: 'system-ui', fontSize: 13, lineHeight: 1.45,
                   }}>
-                    ขั้นตอนปกติ: ยกเลิกแล้วสแกน QR LOT ก่อนสแกนบาร์โค้ดสินค้า<br />
-                    หากฉลากเสียหรือไม่มี QR ให้เลือก/กรอก LOT ทางสำรองด้านล่าง
+                    ไม่มี LOT หรือ LOT ไม่ตรงให้ใส่ LOT เอง
                   </div>
                 )}
                 {pendingLot.qrRequired && (
