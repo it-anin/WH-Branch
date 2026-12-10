@@ -102,16 +102,16 @@ const screenProps = { boxes, setBoxes, activeBoxId, setActiveBoxId, catalog, cat
 [
   { code: 'EMP-01', name: 'มุก' },
   { code: 'EMP-02', name: 'แล็ค' },
-  { code: 'EMP-03', name: 'พี' },     // เปิดสล็อตเดิม (เต้ ออกแล้ว) ให้พนักงานใหม่ — ใช้ procedural avatar (ยังไม่มี sprite)
+  { code: 'EMP-03', name: 'พี' },
   { code: 'EMP-04', name: 'ตั๋ง' },
-  { code: 'EMP-05', name: 'กิฟ' },     // ยังไม่มี sprite — ใช้ procedural avatar
-  { code: 'EMP-06', name: 'อาย' },     // ยังไม่มี sprite — ใช้ procedural avatar
+  { code: 'EMP-05', name: 'กิฟ' },
+  { code: 'EMP-06', name: 'อาย' },
 ]
 ```
 **เพิ่มพนักงานคลังคนใหม่ = ต่อท้ายอาเรย์นี้ 1 บรรทัด (code ถัดไป) — ไม่ต้อง migrate Firestore** ทุกหน้า (แพ็คกิ้ง/Android/กำหนดโซน/Dashboard) อ่านรายชื่อจากอาเรย์นี้ผ่าน `.map()`
 - ต่อ "ท้ายสุด" เสมอ: ลำดับมีผล — `computeCatalogByPacker` ให้คนก่อนหน้าเป็นเจ้าของโซนที่ซ้ำ และลำดับการ์ด/ปุ่มบนจอก็ตามอาเรย์
 - คนใหม่ยังไม่มีโซน → ได้รายการว่าง (หน้าแพ็คกิ้งขึ้น "เช็ค 0/0") จนกว่าจะติ๊กใน **📍 กำหนดโซน** — เครื่องที่เปิดค้างต้องรีโหลดถึงจะเห็นชื่อใหม่
-- `PACKER_COLORS` (PackerDashboard.jsx) มี 4 สี วนซ้ำด้วย `i % 4` → คนที่ 5 เป็นต้นไปสีการ์ดซ้ำกับคนก่อนหน้า (แค่สวยงาม); sprite การ์ตูน → skill `packer-avatar-pixellab`
+- สีประจำตัวและภาพ Chibi 2D Fantasy (`public/characters/chibi/emp-01..06.png` + ตัวสำรอง `apprentice.png`) จัดการรวมไว้ใน `src/packerAvatars.js` (`PACKER_COLORS` มี 8 สีไม่ซ้ำสำหรับ 6 คนแรก + สำรอง 2 สี; พนักงานใหม่ที่ยังไม่มีภาพเฉพาะจะใช้ `apprentice.png` อัตโนมัติ — ดู skill `packer-avatar-pixellab`)
 
 **พนักงานคลังลาออก / เปลี่ยนคน** — ทุกอย่างผูกกับ **`code` ไม่ใช่ชื่อ** (ชื่อบนลัง/สติกเกอร์/CSV เป็น snapshot `box.packer` ที่บันทึกในลังตอนสร้าง/ปิดลัง ไม่ได้อ้าง `PACKERS` ย้อนหลัง → ลังเก่ายังโชว์ชื่อเดิมถูก)
 
@@ -120,7 +120,7 @@ const screenProps = { boxes, setBoxes, activeBoxId, setActiveBoxId, catalog, cat
 | **A. ใช้ code เดิมให้คนใหม่** (ที่เคยทำ: EMP-03 เต้ → พี) | แก้ `name` ในบรรทัดเดิม | ง่ายสุด อาเรย์ไม่โต สีการ์ดไม่เลื่อน — แต่ **คนใหม่สืบทอดทุกอย่างที่ผูกกับ code** (ด้านล่าง) |
 | **B. ลบบรรทัดคนเก่า** (+ ต่อท้าย `EMP-NN` ถัดไปให้คนใหม่) | ลบบรรทัด / เพิ่มบรรทัดใหม่ | ไม่สืบทอดอะไร แต่ **SKU ในโซนของคนเก่าหายจาก checklist ของทุกคน** จนกว่าจะกำหนดโซนใหม่ (`computeCatalogByPacker` แจกเฉพาะคนที่อยู่ใน `PACKERS`; มีแค่ warning "⚠ N SKU ไม่ได้อยู่ในโซนที่กำหนด" ตอนเปิด 📍กำหนดโซน) · ลังวันนี้ของคนเก่าหายจากตัวเลข Dashboard (ยังเห็นใน BoxList/Outbound) · สีการ์ด/ตำแหน่งตัวการ์ตูนของคนที่อยู่ถัดไปเลื่อน (ผูกกับลำดับในอาเรย์) |
 
-- **วิธี A คนใหม่สืบทอด:** (1) โซนใน `config/zoneAssignments[code]` · (2) หน้าตาการ์ตูน — `PACKER_SPRITE_DIRS`/`PACKER_STYLES`/`PACKER_SPRITE_SIZES`/`PACKER_FOOT_PADS`/`PACKER_TOP_PADS` ใน `PackerDashboard.jsx` (คนเก่ามี sprite → คนใหม่หน้าเหมือนคนเก่าจนกว่าจะแก้/ถอด entry — ดู skill `packer-avatar-pixellab`) · (3) **ลังวันนี้ที่คนเก่าแพ็คไว้และยังไม่ Clear** — ถูกหักยอด `need` (`buildPackItems` เทียบ `b.packer.code`), นับในการ์ด Dashboard, โผล่ในปุ่ม "ลังที่ปิดแล้ว" ของ PackScanC, รวมในชิปตัวกรองพนักงานของ Outbound
+- **วิธี A คนใหม่สืบทอด:** (1) โซนใน `config/zoneAssignments[code]` · (2) ตัวการ์ตูน Chibi กิลด์ใน `src/packerAvatars.js` (ออกแบบเป็น Unisex กิลด์คลังยาจึงเข้ากับคนใหม่ได้ทันที — ดู skill `packer-avatar-pixellab`) · (3) **ลังวันนี้ที่คนเก่าแพ็คไว้และยังไม่ Clear** — ถูกหักยอด `need` (`buildPackItems` เทียบ `b.packer.code`), นับในการ์ด Dashboard, โผล่ในปุ่ม "ลังที่ปิดแล้ว" ของ PackScanC, รวมในชิปตัวกรองพนักงานของ Outbound
 - **ลำดับที่ปลอดภัยที่สุด:** เปลี่ยนตอนข้ามวันหลัง **Clear · เริ่มวันถัดไป** (ลังทั้งหมดถูกลบ ข้อ (3) หายไป) → push → รีโหลดทุกเครื่อง → เปิด 📍กำหนดโซน ตรวจแถวของคนนั้น (A: โซนยังเป็นของคนเก่า / B: โซนว่าง)
 - **เปลี่ยนกลางรอบ Picklist:** A = ยอดที่คนเก่าแพ็คไปแล้วถูกหักให้คนใหม่ (ไม่แพ็คซ้ำ) · B ที่ให้ code ใหม่ถือโซนเดิม = คนใหม่เห็นโซนเต็มอีกรอบ → **เสี่ยงแพ็คซ้ำ**
 - ไม่มีตัวตนพนักงานค้างในเครื่อง (`packer` ไม่ persist ใน localStorage) · บันทึกโซน = `setDoc` ทับทั้งก้อน + `normalizeExclusiveZoneAssignments` สร้างเฉพาะคนที่ยังอยู่ใน `PACKERS` → key ของ code ที่ลบไปแล้วหายเองตอนบันทึกโซนครั้งถัดไป

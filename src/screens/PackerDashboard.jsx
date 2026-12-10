@@ -1,7 +1,19 @@
 import { useRef, useEffect, useState } from 'react';
 import { effectivePicklistRunKey, picklistRunKeysOf } from '../units.js';
-
-const PACKER_COLORS = ['#e8692b', '#2b6ce8', '#5c8a3a', '#d94a8a'];
+import {
+  ALL_CHIBI_SHEET_SRCS,
+  ALL_CHIBI_SRCS,
+  CHIBI_SPRITE_METRICS,
+  DEFAULT_AVATAR_SRC,
+  DEFAULT_SHEET_SRC,
+  computeChibiSpriteRect,
+  computeOutsideZoneSlotOffset,
+  computeWalkSpeed,
+  getPackerAvatar,
+  isPackerComplete,
+  resolveNamePillLayout,
+  selectSpriteFrameSlot,
+} from '../packerAvatars.js';
 
 const extractZone = (loc) => {
   const m = String(loc || '').match(/^([A-Za-z]+)/);
@@ -12,39 +24,50 @@ const extractZone = (loc) => {
 // A ชิดผนังซ้าย (เข้าจากขวา) · คู่ B-C/D-E/F-G/H-I/J-K หลังชนกัน · ทางเดินหลักด้านล่าง · ประตูกลาง
 const ZONES_ORDER = ['A', 'B', 'C', 'D', 'E', 'F', 'G', 'H', 'I', 'J', 'K'];
 const ZONE_AISLE = { A: 0, B: 0, C: 1, D: 1, E: 2, F: 2, G: 3, H: 3, I: 4, J: 4, K: 5 };
-const ZONE_LEVELS = { A: 5 }; // ที่เหลือ 7 ชั้น
+const LEFT_SHELF_ZONES = new Set(['A', 'C', 'E', 'G', 'I', 'K']);
 // โซนนอกอาคาร (พื้นที่กว้าง) — เดินออกประตูไปถึง
 const OUTSIDE_ZONES = ['L', 'M', 'N', 'S', 'COOL'];
 const OUTSIDE_SET = new Set(OUTSIDE_ZONES);
 const N_BAYS = { A: 6, default: 8 }; // จำนวนเชลฟ์ (ลึกเข้าผนัง) ต่อโซน — 1=ใกล้ทางเดิน, N=ด้านหลัง
 
+const CHIBI_DRAW_SIZE = CHIBI_SPRITE_METRICS.drawSize;
+
 function roundRect(ctx, x, y, w, h, r) {
+  const rr = Math.min(r, w / 2, h / 2);
   ctx.beginPath();
-  ctx.moveTo(x + r, y);
-  ctx.arcTo(x + w, y, x + w, y + h, r);
-  ctx.arcTo(x + w, y + h, x, y + h, r);
-  ctx.arcTo(x, y + h, x, y, r);
-  ctx.arcTo(x, y, x + w, y, r);
+  ctx.moveTo(x + rr, y);
+  ctx.arcTo(x + w, y, x + w, y + h, rr);
+  ctx.arcTo(x + w, y + h, x, y + h, rr);
+  ctx.arcTo(x, y + h, x, y, rr);
+  ctx.arcTo(x, y, x + w, y, rr);
   ctx.closePath();
 }
 
-function tile(ctx, x, y, w, h, bg, gc, ts = 18) {
-  ctx.fillStyle = bg; ctx.fillRect(x, y, w, h);
+function tile(ctx, x, y, w, h, bg, gc, ts = 20) {
+  ctx.fillStyle = bg;
+  ctx.fillRect(x, y, w, h);
   if (!gc) return;
-  ctx.strokeStyle = gc; ctx.lineWidth = 0.4;
+  ctx.strokeStyle = gc;
+  ctx.lineWidth = 0.6;
   for (let gx = Math.ceil(x / ts) * ts; gx < x + w; gx += ts) {
-    ctx.beginPath(); ctx.moveTo(gx, y); ctx.lineTo(gx, y + h); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(gx, y);
+    ctx.lineTo(gx, y + h);
+    ctx.stroke();
   }
   for (let gy = Math.ceil(y / ts) * ts; gy < y + h; gy += ts) {
-    ctx.beginPath(); ctx.moveTo(x, gy); ctx.lineTo(x + w, gy); ctx.stroke();
+    ctx.beginPath();
+    ctx.moveTo(x, gy);
+    ctx.lineTo(x + w, gy);
+    ctx.stroke();
   }
 }
 
 function buildLayout(w, H, nPackers) {
-  const pad = 14;
-  const shelfTop = 24;
-  const roomBottom = Math.round(H * 0.6);   // ผนังล่างของห้องคลัง
-  const mainAisleY = roomBottom - 20;       // ทางเดินหลัก (ในห้อง)
+  const pad = 16;
+  const shelfTop = 52; // เผื่อระยะด้านบนให้หมวกและป้ายชื่อไม่ตัดขอบตอนเดินถึงเชลฟ์ 8
+  const roomBottom = Math.round(H * 0.64); // ผนังล่างของห้องคลัง
+  const mainAisleY = roomBottom - 20;      // ทางเดินหลัก (ในห้อง)
   const shelfH = mainAisleY - 14 - shelfTop;
   const doorX = w / 2;
 
@@ -59,433 +82,645 @@ function buildLayout(w, H, nPackers) {
   const nShelf = segs.filter(s => s.t === 's').length; // 11
   const nAisle = segs.filter(s => s.t === 'a').length; // 6
   const avail = w - pad * 2;
-  // ทางเดินกว้างขึ้น (1.4x ของชั้น) เพื่อให้ sprite 68px ยืนได้ไม่ทับชั้น
+  // ทางเดินกว้างขึ้น (1.4x ของชั้น) เพื่อให้ตัว Chibi ยืนได้สบายและแยกโซนชัด
   const SW = avail / (nShelf + nAisle * 1.4);
   const AW = SW * 1.4;
 
   let x = pad;
   const shelfRects = {}, aisleX = {}, aisleRects = {};
   segs.forEach(s => {
-    if (s.t === 's') { shelfRects[s.z] = { x, y: shelfTop, w: SW - 3, h: shelfH }; x += SW; }
-    else { aisleX[s.id] = x + AW / 2; aisleRects[s.id] = { x, y: shelfTop, w: AW, h: shelfH }; x += AW; }
+    if (s.t === 's') {
+      shelfRects[s.z] = { x, y: shelfTop, w: SW - 3, h: shelfH };
+      x += SW;
+    } else {
+      aisleX[s.id] = x + AW / 2;
+      aisleRects[s.id] = { x, y: shelfTop, w: AW, h: shelfH };
+      x += AW;
+    }
   });
 
   const standPos = {};
   ZONES_ORDER.forEach(z => {
-    const r = shelfRects[z]; if (!r) return;
+    const r = shelfRects[z];
+    if (!r) return;
     const ax = aisleX[ZONE_AISLE[z]];
-    // ยืนกลางทางเดินพอดี (ไม่ offset ไปทับชั้น) — ป้องกัน sprite ทับชั้นข้างเคียง
-    standPos[z] = { x: ax, y: shelfTop + shelfH * 0.52 };
+    // ขยับเข้าใกล้ฝั่งชั้นของโซนนั้นเล็กน้อย กันคนทำงานคนละฝั่งทางเดินเดียวกันยืนทับกัน
+    const sideOffset = z === 'K' ? 0 : (LEFT_SHELF_ZONES.has(z) ? -Math.min(11, AW * 0.16) : Math.min(11, AW * 0.16));
+    standPos[z] = { x: ax + sideOffset, y: shelfTop + shelfH * 0.54, face: LEFT_SHELF_ZONES.has(z) ? -1 : 1 };
   });
 
   // ── นอกอาคาร: โซน L, M, N, S, COOL (พื้นที่กว้าง) ──
   const areaRects = {};
-  const oy = roomBottom + 18;
-  const oh = H - oy - 12;
+  const oy = roomBottom + 20;
+  const oh = H - oy - 14;
   const ogap = 12;
   const ow = (avail - ogap * (OUTSIDE_ZONES.length - 1)) / OUTSIDE_ZONES.length;
   OUTSIDE_ZONES.forEach((z, i) => {
     const ox = pad + i * (ow + ogap);
     areaRects[z] = { x: ox, y: oy, w: ow, h: oh };
-    standPos[z] = { x: ox + ow / 2, y: oy + oh * 0.58 };
+    standPos[z] = { x: ox + ow / 2, y: oy + oh * 0.84, face: 1 };
   });
 
   const home = [];
   for (let i = 0; i < nPackers; i++) {
-    home.push({ x: pad + 40 + i * ((avail - 80) / Math.max(1, nPackers - 1)), y: mainAisleY });
+    home.push({ x: pad + 44 + i * ((avail - 88) / Math.max(1, nPackers - 1)), y: mainAisleY, face: 1 });
   }
   return { shelfRects, areaRects, aisleRects, standPos, aisleX, mainAisleY, shelfTop, shelfH, roomBottom, doorX, home };
 }
 
+// ── Warm Apothecary Parchment: โซนนอกอาคาร (L, M, N, S, COOL) ──
 function drawArea(ctx, z, r, active) {
   const cold = z === 'COOL';
-  // shadow
-  ctx.fillStyle = 'rgba(0,0,0,0.10)';
-  roundRect(ctx, r.x + 3, r.y + 4, r.w, r.h, 8); ctx.fill();
-  // fill
-  ctx.fillStyle = active ? (cold ? '#bcd6e2' : '#d2dcc0') : '#d2cdbd';
-  roundRect(ctx, r.x, r.y, r.w, r.h, 8); ctx.fill();
-  ctx.strokeStyle = active ? (cold ? '#6f9fb2' : '#93a974') : '#b3ab95';
-  ctx.lineWidth = 2; roundRect(ctx, r.x, r.y, r.w, r.h, 8); ctx.stroke();
-  // พาเลทจากมุมมองด้านบน
-  const bw = 12, gap = 4;
-  const cols = Math.max(1, Math.floor((r.w - 12) / (bw + gap)));
-  const rows = Math.max(1, Math.floor((r.h - 22) / (bw + gap)));
-  for (let ri = 0; ri < rows; ri++) for (let ci = 0; ci < cols; ci++) {
-    const cx = r.x + 8 + ci * (bw + gap);
-    const cy = r.y + 20 + ri * (bw + gap);
-    ctx.fillStyle = cold ? '#9fc2d0' : '#c6b083';
-    ctx.fillRect(cx, cy, bw, bw);
-    ctx.fillStyle = 'rgba(255,255,255,0.22)'; ctx.fillRect(cx, cy, bw, 2.5);
-    ctx.strokeStyle = 'rgba(0,0,0,0.12)'; ctx.lineWidth = 0.4; ctx.strokeRect(cx, cy, bw, bw);
+  ctx.fillStyle = 'rgba(58, 42, 22, 0.11)';
+  roundRect(ctx, r.x + 3, r.y + 4, r.w, r.h, 10);
+  ctx.fill();
+
+  const fill = active
+    ? (cold ? '#d2eaf4' : '#d9e1c4')
+    : (cold ? '#cfd9df' : '#d6cfc0');
+  const stroke = active
+    ? (cold ? '#6da3bc' : '#8aa268')
+    : '#b5ab96';
+  ctx.fillStyle = fill;
+  roundRect(ctx, r.x, r.y, r.w, r.h, 10);
+  ctx.fill();
+  ctx.strokeStyle = stroke;
+  ctx.lineWidth = 2;
+  roundRect(ctx, r.x, r.y, r.w, r.h, 10);
+  ctx.stroke();
+
+  ctx.save();
+  roundRect(ctx, r.x + 1, r.y + 1, r.w - 2, r.h - 2, 9);
+  ctx.clip();
+  ctx.fillStyle = cold ? 'rgba(255,255,255,0.34)' : 'rgba(255,250,235,0.22)';
+  ctx.fillRect(r.x, r.y, r.w, 6);
+
+  const bw = 13, gap = 5;
+  const cols = Math.max(1, Math.floor((r.w - 16) / (bw + gap)));
+  const rows = Math.max(1, Math.floor((r.h - 28) / (bw + gap)));
+  const gridW = cols * bw + (cols - 1) * gap;
+  const startX = r.x + (r.w - gridW) / 2;
+  for (let ri = 0; ri < rows; ri++) {
+    for (let ci = 0; ci < cols; ci++) {
+      const cx = startX + ci * (bw + gap);
+      const cy = r.y + 24 + ri * (bw + gap);
+      ctx.fillStyle = cold ? 'rgba(155, 206, 226, 0.72)' : 'rgba(196, 168, 118, 0.72)';
+      roundRect(ctx, cx, cy, bw, bw, 2.5);
+      ctx.fill();
+      ctx.fillStyle = cold ? 'rgba(255,255,255,0.42)' : 'rgba(255,248,228,0.32)';
+      ctx.fillRect(cx + 1.5, cy + 1.5, bw - 3, 2.5);
+      ctx.strokeStyle = cold ? 'rgba(72, 132, 158, 0.28)' : 'rgba(110, 78, 34, 0.22)';
+      ctx.lineWidth = 0.7;
+      roundRect(ctx, cx, cy, bw, bw, 2.5);
+      ctx.stroke();
+    }
   }
-  ctx.fillStyle = '#2a3530';
-  ctx.font = `bold ${z.length > 2 ? 11 : 14}px "JetBrains Mono", monospace`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-  ctx.fillText(z, r.x + r.w / 2, r.y + 13);
+  ctx.restore();
+
+  const pillW = Math.min(r.w - 14, z.length > 2 ? 62 : 34);
+  const pillX = r.x + (r.w - pillW) / 2;
+  const pillY = r.y + 5;
+  ctx.fillStyle = active ? (cold ? '#4a85a1' : '#6f854d') : '#8d8370';
+  roundRect(ctx, pillX, pillY, pillW, 16, 6);
+  ctx.fill();
+  ctx.fillStyle = '#fffaf0';
+  ctx.font = `bold ${z.length > 2 ? 10.5 : 12}px "JetBrains Mono", monospace`;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(z, r.x + r.w / 2, pillY + 8.5);
   ctx.textBaseline = 'alphabetic';
 }
 
-// drawShelf → ถูกแทนที่ด้วย drawShelfTop (top-down view)
+// ── Warm Apothecary Parchment: ชั้นวาง A–K (top-down มุมมน + เงาไม้โอ๊ค + แสงไฮไลต์เบย์) ──
 function drawShelfTop(ctx, z, r, active, marks) {
   const nBays = N_BAYS[z] || N_BAYS.default;
-  const H16   = Math.max(14, Math.min(20, r.h * 0.075));
-  const bayH  = (r.h - H16) / nBays;
+  const H16 = Math.max(15, Math.min(21, r.h * 0.085));
+  const bayH = (r.h - H16) / nBays;
 
-  // drop shadow
-  ctx.fillStyle = 'rgba(0,0,0,0.12)';
-  ctx.fillRect(r.x + 4, r.y + 5, r.w, r.h);
-  // surface
-  ctx.fillStyle = active ? '#c8a055' : '#b8ad90';
+  ctx.fillStyle = 'rgba(62, 42, 18, 0.13)';
+  roundRect(ctx, r.x + 3.5, r.y + 4.5, r.w, r.h, 5);
+  ctx.fill();
+
+  ctx.save();
+  roundRect(ctx, r.x, r.y, r.w, r.h, 5);
+  ctx.clip();
+
+  ctx.fillStyle = active ? '#d6ae6c' : '#c9c0ac';
   ctx.fillRect(r.x, r.y, r.w, r.h);
-  // NW highlight (แสงจากซ้ายบน)
-  ctx.fillStyle = active ? '#deba6a' : '#ccc0a0';
-  ctx.fillRect(r.x, r.y, r.w, 2.5);
-  ctx.fillStyle = active ? '#d0aa58' : '#c4b898';
-  ctx.fillRect(r.x, r.y, 2, r.h);
-  // SE dark edge
-  ctx.fillStyle = active ? 'rgba(85,50,8,0.16)' : 'rgba(65,52,35,0.12)';
-  ctx.fillRect(r.x, r.y + r.h - 2, r.w, 2);
-  ctx.fillRect(r.x + r.w - 2, r.y, 2, r.h);
 
-  // ── Bay grid (เชลฟ์ย่อย) ──
+  ctx.fillStyle = active ? 'rgba(255, 244, 214, 0.34)' : 'rgba(255, 250, 238, 0.24)';
+  ctx.fillRect(r.x, r.y, 2.5, r.h);
+  ctx.fillStyle = active ? 'rgba(92, 54, 12, 0.16)' : 'rgba(72, 58, 38, 0.12)';
+  ctx.fillRect(r.x + r.w - 2.5, r.y, 2.5, r.h);
+  ctx.fillRect(r.x, r.y + r.h - 2.5, r.w, 2.5);
+
   for (let i = 0; i < nBays; i++) {
     const by0 = r.y + H16 + i * bayH;
-    const shelfNum = nBays - i; // 1 = ใกล้ main aisle, N = ด้านหลัง
+    const shelfNum = nBays - i;
     if (i % 2 === 0) {
-      ctx.fillStyle = active ? 'rgba(155,108,28,0.07)' : 'rgba(88,75,52,0.05)';
+      ctx.fillStyle = active ? 'rgba(138, 86, 22, 0.075)' : 'rgba(84, 70, 48, 0.055)';
       ctx.fillRect(r.x + 1, by0, r.w - 2, bayH);
     }
     if (bayH >= 10) {
-      const fs = Math.max(6, Math.min(8, bayH * 0.48));
-      ctx.fillStyle = active ? 'rgba(80,52,8,0.40)' : 'rgba(62,50,32,0.35)';
-      ctx.font = `${fs}px monospace`;
+      const fs = Math.max(6.5, Math.min(8.5, bayH * 0.44));
+      ctx.fillStyle = active ? 'rgba(82, 48, 12, 0.45)' : 'rgba(66, 54, 38, 0.38)';
+      ctx.font = `600 ${fs}px "JetBrains Mono", monospace`;
       ctx.textAlign = 'left';
-      ctx.fillText(shelfNum, r.x + 2.5, by0 + bayH * 0.68);
+      ctx.fillText(shelfNum, r.x + 3.5, by0 + bayH * 0.66);
     }
     if (i > 0) {
-      ctx.strokeStyle = active ? 'rgba(108,76,18,0.16)' : 'rgba(85,68,45,0.12)';
-      ctx.lineWidth = 0.5;
-      ctx.beginPath(); ctx.moveTo(r.x + 1, by0); ctx.lineTo(r.x + r.w - 1, by0); ctx.stroke();
+      ctx.strokeStyle = active ? 'rgba(105, 68, 18, 0.20)' : 'rgba(88, 72, 48, 0.14)';
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.moveTo(r.x + 1, by0);
+      ctx.lineTo(r.x + r.w - 1, by0);
+      ctx.stroke();
     }
   }
 
-  // ── Location highlights ──
-  if (marks) marks.forEach(m => {
-    if (!m.shelf) return;
-    const bayIdx = nBays - m.shelf;
-    if (bayIdx < 0 || bayIdx >= nBays) return;
-    const by0 = r.y + H16 + bayIdx * bayH;
-    ctx.fillStyle = m.color + '3a';
-    ctx.fillRect(r.x, by0, r.w, bayH);
-    ctx.strokeStyle = m.color; ctx.lineWidth = 1.5;
-    ctx.strokeRect(r.x + 0.75, by0 + 0.75, r.w - 1.5, bayH - 1.5);
-    if (bayH >= 9 && r.w >= 16) {
-      const fs = Math.max(7, Math.min(10, Math.min(bayH * 0.55, r.w * 0.18)));
-      ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
-      ctx.fillStyle = m.color;
-      ctx.font = `bold ${fs}px monospace`;
-      ctx.fillText(m.code || z, r.x + r.w / 2, by0 + bayH * (m.level ? 0.38 : 0.52));
-      if (m.level && bayH >= 16) {
-        ctx.fillStyle = 'rgba(0,0,0,0.42)';
-        ctx.font = `${Math.max(6, fs - 1)}px monospace`;
-        ctx.fillText(`L${m.level}`, r.x + r.w / 2, by0 + bayH * 0.72);
+  if (marks) {
+    marks.forEach(m => {
+      if (!m.shelf) return;
+      const bayIdx = nBays - m.shelf;
+      if (bayIdx < 0 || bayIdx >= nBays) return;
+      const by0 = r.y + H16 + bayIdx * bayH;
+      ctx.fillStyle = m.color + '42';
+      ctx.fillRect(r.x + 1, by0 + 0.5, r.w - 2, bayH - 1);
+      ctx.fillStyle = 'rgba(255, 252, 240, 0.32)';
+      ctx.fillRect(r.x + 2, by0 + 1.5, r.w - 4, Math.min(4, bayH * 0.2));
+      ctx.strokeStyle = m.color;
+      ctx.lineWidth = 2;
+      ctx.strokeRect(r.x + 1.25, by0 + 1, r.w - 2.5, bayH - 2);
+
+      if (bayH >= 9 && r.w >= 16) {
+        const fs = Math.max(7.5, Math.min(10.5, Math.min(bayH * 0.5, r.w * 0.2)));
+        ctx.textAlign = 'center';
+        ctx.textBaseline = 'middle';
+        ctx.fillStyle = '#2d2115';
+        ctx.font = `bold ${fs}px "JetBrains Mono", monospace`;
+        ctx.fillText(m.code || z, r.x + r.w / 2, by0 + bayH * (m.level ? 0.37 : 0.52));
+        if (m.level && bayH >= 16) {
+          ctx.fillStyle = m.color;
+          ctx.font = `bold ${Math.max(6.5, fs - 1)}px "JetBrains Mono", monospace`;
+          ctx.fillText(`L${m.level}`, r.x + r.w / 2, by0 + bayH * 0.74);
+        }
+        ctx.textBaseline = 'alphabetic';
       }
-      ctx.textBaseline = 'alphabetic';
-    }
-  });
+    });
+  }
 
-  // outline
-  ctx.strokeStyle = active ? 'rgba(88,52,8,0.42)' : 'rgba(68,55,36,0.26)';
-  ctx.lineWidth = 1;
-  ctx.strokeRect(r.x, r.y, r.w, r.h);
-
-  // ── Header band (ป้ายโซน) ──
-  ctx.fillStyle = active ? '#a07020' : '#887048';
+  ctx.fillStyle = active ? '#8f5d24' : '#857862';
   ctx.fillRect(r.x, r.y, r.w, H16);
-  ctx.fillStyle = 'rgba(255,255,255,0.10)';
+  ctx.fillStyle = 'rgba(255, 248, 224, 0.16)';
   ctx.fillRect(r.x, r.y, r.w, 2.5);
-  ctx.fillStyle = active ? 'rgba(52,32,5,0.28)' : 'rgba(45,36,20,0.16)';
+  ctx.fillStyle = 'rgba(42, 24, 6, 0.25)';
   ctx.fillRect(r.x, r.y + H16 - 1.5, r.w, 1.5);
-  const fsh = z.length > 1 ? Math.max(8, Math.round(H16 * 0.6)) : Math.max(9, Math.round(H16 * 0.7));
-  ctx.fillStyle = '#fff8e0';
+
+  const fsh = z.length > 1 ? Math.max(8.5, Math.round(H16 * 0.58)) : Math.max(9.5, Math.round(H16 * 0.68));
+  ctx.fillStyle = '#fff9eb';
   ctx.font = `bold ${fsh}px "JetBrains Mono", monospace`;
-  ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
   ctx.fillText(z, r.x + r.w / 2, r.y + H16 / 2 + 0.5);
   ctx.textBaseline = 'alphabetic';
+
+  ctx.restore();
+
+  ctx.strokeStyle = active ? 'rgba(96, 58, 16, 0.52)' : 'rgba(78, 64, 44, 0.32)';
+  ctx.lineWidth = 1.25;
+  roundRect(ctx, r.x, r.y, r.w, r.h, 5);
+  ctx.stroke();
 }
 
-// ─── Sprite-based avatars (PixelLab generated, 8-direction, 68×68, 4-frame walk) ───
-// โครงสร้าง:
-//   public/characters/{empCode}/{DIR}.png            — idle pose (8 ทิศ)
-//   public/characters/{empCode}/walking/{DIR}/frame_000..003.png — walk cycle 4 frames × 8 ทิศ
-const SPRITE_DIRS = ['N', 'NE', 'E', 'SE', 'S', 'SW', 'W', 'NW'];
-const SPRITE_SIZE = 68;     // ขนาดที่วาด (ตรงกับ source ของ PixelLab — ไม่ scale, ภาพคมสุด)
-const SPRITE_FOOT_PAD = 14; // padding ว่างใต้ฝ่าเท้าใน sprite (default PixelLab v3 68×68)
-const SPRITE_TOP_PAD = 8;   // padding ว่างเหนือหัวใน sprite (default)
-// per-character override — sprite ของแต่ละคนอาจขนาด/padding ต่างกันถ้า PixelLab gen คนละรอบ
-const PACKER_SPRITE_SIZES = {
-  'EMP-04': 96,  // emp-03 sprite — canvas 96×96 (PixelLab gen 64px → 96 canvas)
-};
-const PACKER_FOOT_PADS = {
-  'EMP-04': 24,  // emp-03 sprite — วัดได้ 24px ใต้เท้า
-};
-const PACKER_TOP_PADS = {
-  'EMP-04': 24,  // emp-03 sprite — วัดได้ 24px เหนือหัว
-};
-const WALK_FRAMES = 4;
-const PACKER_SPRITE_DIRS = {
-  'EMP-01': '/characters/emp-02',   // มุก ใช้ตัวการ์ตูนจาก emp-02
-  'EMP-02': '/characters/emp-01',   // แล็ค ใช้ตัวการ์ตูนจาก emp-01 (ผมบลอนด์ + แว่น)
-  // 'EMP-03': '/characters/emp-03',
-  'EMP-04': '/characters/emp-03',
-};
-const spriteCache = {};      // { [empCode]: { idle: { [dir]: Image }, walk: { [dir]: [Image x 4] } } }
-Object.entries(PACKER_SPRITE_DIRS).forEach(([code, path]) => {
-  const idle = {}, walk = {};
-  SPRITE_DIRS.forEach(d => {
-    const img = new Image(); img.src = `${path}/${d}.png`; idle[d] = img;
-    walk[d] = Array.from({ length: WALK_FRAMES }, (_, i) => {
-      const w = new Image(); w.src = `${path}/walking/${d}/frame_${String(i).padStart(3, '0')}.png`; return w;
-    });
+// ─── 2D Chibi Portrait + Walk Sprite Sheet Cache ───
+const chibiImageCache = {};
+const chibiSheetCache = {};
+if (typeof Image !== 'undefined') {
+  ALL_CHIBI_SRCS.forEach((src) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    chibiImageCache[src] = img;
   });
-  spriteCache[code] = { idle, walk };
-});
-
-// คำนวณทิศ 8 ช่องจากเวกเตอร์การเคลื่อนที่ (dx, dy ในระบบ canvas: dy+ = ลง)
-function dirFromVec(dx, dy) {
-  const deg = Math.atan2(dy, dx) * 180 / Math.PI; // -180..180  (0=E, 90=S, -90=N)
-  if (deg >= -22.5 && deg < 22.5) return 'E';
-  if (deg >= 22.5 && deg < 67.5) return 'SE';
-  if (deg >= 67.5 && deg < 112.5) return 'S';
-  if (deg >= 112.5 && deg < 157.5) return 'SW';
-  if (deg >= 157.5 || deg < -157.5) return 'W';
-  if (deg >= -157.5 && deg < -112.5) return 'NW';
-  if (deg >= -112.5 && deg < -67.5) return 'N';
-  return 'NE'; // -67.5..-22.5
+  ALL_CHIBI_SHEET_SRCS.forEach((src) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    chibiSheetCache[src] = img;
+  });
 }
 
-function getSprite(ch) {
-  const set = spriteCache[ch.code];
-  if (!set) return null;
-  const dir = ch.dir || 'S';
-  // กำลังเดิน (มี waypoint) → ใช้ walk frame, ไม่งั้นใช้ idle
-  const walking = ch.wp && ch.wp.length > 0;
-  const img = walking
-    ? set.walk[dir][ch.frame % WALK_FRAMES]
-    : set.idle[dir];
-  return (img && img.complete && img.naturalWidth > 0) ? img : null;
-}
-
-function drawSpriteChar(ctx, ch, img) {
-  const x = Math.round(ch.x), y = Math.round(ch.y);
-  const spriteSize = PACKER_SPRITE_SIZES[ch.code] ?? SPRITE_SIZE;
-  const footPad = PACKER_FOOT_PADS[ch.code] ?? SPRITE_FOOT_PAD;
-  const topPad = PACKER_TOP_PADS[ch.code] ?? SPRITE_TOP_PAD;
-  // headTop ยึดตำแหน่งหัวจริงในแต่ละ sprite (ไม่ใช่ขอบบนของ canvas) — ชื่อจะอยู่เหนือหัวจริง ๆ
-  const headTop = y - spriteSize + footPad + (topPad - SPRITE_TOP_PAD) + 4;
-
-  // เงา
-  ctx.fillStyle = 'rgba(0,0,0,0.18)';
-  ctx.beginPath(); ctx.ellipse(x, y + 2, 13, 4, 0, 0, Math.PI * 2); ctx.fill();
-  // ตัวการ์ตูน — วาดที่ native size เพื่อ pixel คมสุด (รองรับ source ขนาดต่าง)
-  ctx.drawImage(img, x - spriteSize / 2, y - spriteSize + footPad);
-  // ป๊อปอัพ +1
-  if (ch.pop > 0) {
-    const py = headTop - 12 - (1 - ch.pop) * 14;
-    ctx.globalAlpha = Math.min(1, ch.pop * 1.5);
-    ctx.fillStyle = '#caa472'; ctx.fillRect(x - 6, py - 6, 12, 12);
-    ctx.fillStyle = '#8a6a3f'; ctx.fillRect(x - 6, py - 6, 12, 3);
-    ctx.fillStyle = '#2e7d32'; ctx.font = 'bold 13px "JetBrains Mono"';
-    ctx.textAlign = 'left'; ctx.fillText('+1', x + 8, py + 4);
-    ctx.globalAlpha = 1;
+function getChibiSpriteSource(avatarSrc, sheetSrc) {
+  const sheet = chibiSheetCache[sheetSrc] || chibiSheetCache[DEFAULT_SHEET_SRC];
+  if (sheet && sheet.complete && sheet.naturalWidth >= CHIBI_SPRITE_METRICS.canvasSize && sheet.naturalHeight > 0) {
+    const frameSize = sheet.naturalHeight;
+    const totalFrames = Math.max(1, Math.floor(sheet.naturalWidth / frameSize));
+    return { img: sheet, frameW: frameSize, frameH: sheet.naturalHeight, totalFrames };
   }
-  // ชื่อ
-  ctx.fillStyle = '#3a2f1e';
-  ctx.font = 'bold 12px "system-ui", sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(ch.name, x, headTop - 4);
+  const portrait = chibiImageCache[avatarSrc] || chibiImageCache[DEFAULT_AVATAR_SRC];
+  if (portrait && portrait.complete && portrait.naturalWidth > 0) {
+    return { img: portrait, frameW: portrait.naturalWidth, frameH: portrait.naturalHeight, totalFrames: 1 };
+  }
+  const fallback = chibiImageCache[DEFAULT_AVATAR_SRC];
+  if (fallback && fallback.complete && fallback.naturalWidth > 0) {
+    return { img: fallback, frameW: fallback.naturalWidth, frameH: fallback.naturalHeight, totalFrames: 1 };
+  }
+  return null;
 }
 
-// ตัวการ์ตูนสไตล์ Gather.town (fallback) — pixel avatar หัวโต hoodie + ผมสไปคี้
-const GT_OUTLINE = '#2e2b3d', GT_SKIN = '#f4cfa6', GT_PANTS = '#2a3548', GT_SHOE = '#3a3025';
-
-// ลุคต่อพนักงาน — hair (ผม), hood (เสื้อฮู้ดดี้), hat (หมวกแก๊ป), glasses (แว่น)
-const PACKER_STYLES = {
-  'EMP-01': { hair: '#caa056', hood: '#1c2a4a', glasses: true },   // มุก — ผมบลอนด์ + แว่น + ฮู้ดน้ำเงิน
-  'EMP-02': { hair: '#1a1a1a', hood: '#1f1f1f', hat: '#a92020' },  // แล็ค — ผมดำ + แก๊ปแดง + ฮู้ดดำ
-  'EMP-03': { hair: '#3a2a1f', hood: '#2c4a2a' },                  // พี — ผมน้ำตาลเข้ม + ฮู้ดเขียว (procedural — ยังไม่มี sprite)
-  'EMP-04': { hair: '#5b3a22', hood: '#1e5aa0' },                  // ตั๋ง — ผมน้ำตาล + ฮู้ดฟ้า
-};
-
-function drawChar(ctx, ch) {
-  // ถ้ามี sprite ของพนักงานคนนี้ — ใช้ sprite (overrides pixel-art ด้านล่าง)
-  const sprite = getSprite(ch);
-  if (sprite) { drawSpriteChar(ctx, ch, sprite); return; }
-
-  const S = 2.4, x = Math.round(ch.x), y = Math.round(ch.y);
-  const step = ch.frame % 2 === 1;
-  const bob = step ? 0.4 : 0;
-  const liftL = ch.frame === 1 ? 0.9 : 0;
-  const liftR = ch.frame === 3 ? 0.9 : 0;
-  const headTop = -18 * S;
-
-  const st = ch.style || {};
-  const HAIR = st.hair || '#5b3a22';
-  const HOOD = st.hood || ch.color || '#1e5aa0';
-
+// วาดดาวประกายเวท 4 แฉก
+function drawFourPointStar(ctx, x, y, r, fill, alpha = 1) {
   ctx.save();
-  ctx.translate(x, y - bob * S);
-
-  const blk = (bx, by, bw, bh, fill) => {
-    bx = Math.round(bx); by = Math.round(by); bw = Math.round(bw); bh = Math.round(bh);
-    ctx.fillStyle = GT_OUTLINE; ctx.fillRect(bx - 1, by - 1, bw + 2, bh + 2);
-    ctx.fillStyle = fill; ctx.fillRect(bx, by, bw, bh);
-  };
-  const ub = (xl, base, w, h, fill) => blk(xl * S, -(base + h) * S, w * S, h * S, fill);
-  // ไม่มีขอบ (สำหรับ accent เล็กๆ)
-  const ubNoBorder = (xl, base, w, h, fill) => {
-    ctx.fillStyle = fill;
-    ctx.fillRect(Math.round(xl * S), Math.round(-(base + h) * S), Math.round(w * S), Math.round(h * S));
-  };
-
-  // เงา
-  ctx.fillStyle = 'rgba(0,0,0,0.18)';
-  ctx.beginPath(); ctx.ellipse(0, bob * S + 2, 5.5 * S, 1.6 * S, 0, 0, Math.PI * 2); ctx.fill();
-
-  // ขา + รองเท้า
-  ub(-3, 0 + liftL, 2, 1, GT_SHOE); ub(-3, 1 + liftL, 2, 3 - liftL, GT_PANTS);
-  ub(1, 0 + liftR, 2, 1, GT_SHOE); ub(1, 1 + liftR, 2, 3 - liftR, GT_PANTS);
-
-  // ลำตัว (Hoodie) — กว้างขึ้นเล็กน้อย ดูเป็นเสื้อหนา
-  ub(-4.5, 4, 9, 6.5, HOOD);
-  // ลายซิป/เชือกฮู้ด (เส้นกลางแนวตั้ง)
-  ubNoBorder(-0.25, 5, 0.5, 4, '#2a2230');
-  // แขน (สีเดียวกับ hoodie)
-  ub(-5.8, 5, 1.6, 4.5, HOOD); ub(4.2, 5, 1.6, 4.5, HOOD);
-  // มือ (skin)
-  ub(-5.8, 4.4, 1.6, 0.8, GT_SKIN); ub(4.2, 4.4, 1.6, 0.8, GT_SKIN);
-
-  // ฮู้ด (ผ้าคลุมไหล่ด้านหลังคอ) — แถบสีเข้มกว่า hoodie นิดหน่อย
-  ub(-4.8, 9.6, 9.6, 1.4, HOOD);
-
-  // หัว (ใหญ่ขึ้น — chibi style)
-  ub(-4.7, 11, 9.4, 7, GT_SKIN);
-
-  // ผม — base + ข้างสองข้าง + ทรงสไปคี้บน
-  ub(-5, 16.5, 10, 1.8, HAIR);     // ด้านบนของหัว
-  ub(-4.9, 13, 1.4, 4, HAIR);      // ข้างซ้าย (จอน)
-  ub(3.5, 13, 1.4, 4, HAIR);       // ข้างขวา (จอน)
-  // Spikes (ฟันปลาเล็กๆ ด้านบน)
-  ub(-3.8, 17.8, 1.4, 1.2, HAIR);
-  ub(-2.0, 18.2, 1.4, 1.4, HAIR);
-  ub(-0.2, 17.9, 1.4, 1.3, HAIR);
-  ub(1.6, 18.2, 1.4, 1.4, HAIR);
-  ub(3.0, 17.8, 1.2, 1.1, HAIR);
-
-  // หมวกแก๊ป (option) — วาดทับผมด้านบน
-  if (st.hat) {
-    ub(-5, 17.5, 10, 2, st.hat);
-    ub(-5, 19.2, 5.5, 0.9, st.hat);
-    // โลโก้กลางหมวก
-    ubNoBorder(-1, 18.2, 2, 1, '#fff');
+  ctx.globalAlpha = alpha;
+  ctx.fillStyle = fill;
+  ctx.beginPath();
+  for (let i = 0; i < 8; i++) {
+    const rad = i % 2 === 0 ? r : r * 0.36;
+    const ang = (i * Math.PI) / 4;
+    const px = x + Math.cos(ang) * rad;
+    const py = y + Math.sin(ang) * rad;
+    if (i === 0) ctx.moveTo(px, py);
+    else ctx.lineTo(px, py);
   }
-
-  // ตา
-  const eo = ch.facing > 0 ? 0.3 : -0.3;
-  ub(-2.9 + eo, 13.8, 1.5, 1.7, GT_OUTLINE); ub(1.4 + eo, 13.8, 1.5, 1.7, GT_OUTLINE);
-  ctx.fillStyle = '#fff';
-  ctx.fillRect(Math.round((-2.6 + eo) * S), Math.round(-15.2 * S), Math.round(0.6 * S), Math.round(0.6 * S));
-  ctx.fillRect(Math.round((1.7 + eo) * S), Math.round(-15.2 * S), Math.round(0.6 * S), Math.round(0.6 * S));
-
-  // แว่นตา (option)
-  if (st.glasses) {
-    ctx.strokeStyle = GT_OUTLINE;
-    ctx.lineWidth = Math.max(1.2, S * 0.4);
-    const gy = -15.5 * S, gh = 2.4 * S;
-    ctx.strokeRect((-3.2 + eo) * S, gy, 2.6 * S, gh);
-    ctx.strokeRect((1.1 + eo) * S, gy, 2.6 * S, gh);
-    ctx.beginPath();
-    ctx.moveTo((-0.6 + eo) * S, gy + gh / 2); ctx.lineTo((1.1 + eo) * S, gy + gh / 2);
-    ctx.stroke();
-  }
-
-  // แก้มแดง
-  ctx.fillStyle = 'rgba(230,120,110,0.45)';
-  ctx.fillRect(Math.round(-3.8 * S), Math.round(-13 * S), Math.round(1.4 * S), Math.round(1 * S));
-  ctx.fillRect(Math.round(2.4 * S), Math.round(-13 * S), Math.round(1.4 * S), Math.round(1 * S));
-
-  // ปาก
-  ctx.fillStyle = GT_OUTLINE;
-  ctx.fillRect(Math.round(-0.8 * S), Math.round(-12.5 * S), Math.round(1.6 * S), Math.round(0.5 * S));
-
-  // ป๊อปตอนหยิบ
-  if (ch.pop > 0) {
-    const py = headTop - 12 - (1 - ch.pop) * 14;
-    ctx.globalAlpha = Math.min(1, ch.pop * 1.5);
-    ctx.fillStyle = '#caa472'; ctx.fillRect(-6, py - 6, 12, 12);
-    ctx.fillStyle = '#8a6a3f'; ctx.fillRect(-6, py - 6, 12, 3);
-    ctx.fillStyle = '#2e7d32'; ctx.font = 'bold 13px "JetBrains Mono"';
-    ctx.textAlign = 'left'; ctx.fillText('+1', 8, py + 4);
-    ctx.globalAlpha = 1;
-  }
-  // ชื่อ
-  ctx.fillStyle = '#3a2f1e';
-  ctx.font = 'bold 12px "system-ui", sans-serif';
-  ctx.textAlign = 'center';
-  ctx.fillText(ch.name, 0, headTop - 8);
-
+  ctx.closePath();
+  ctx.fill();
   ctx.restore();
 }
 
-function renderScene(ctx, L, chars, zonesInData, w, H) {
+// วาดมงกุฎทองจิ๋วฉลองครบ 100%
+function drawCompletionCrown(ctx, x, y, t, reducedMotion) {
+  const bob = reducedMotion ? 0 : Math.sin(t * 0.004) * 1.8;
+  const cy = y + bob;
+  ctx.save();
+  ctx.translate(x, cy);
+
+  ctx.fillStyle = 'rgba(245, 200, 66, 0.32)';
+  ctx.beginPath();
+  ctx.ellipse(0, 0, 11, 7, 0, 0, Math.PI * 2);
+  ctx.fill();
+
+  ctx.beginPath();
+  ctx.moveTo(-8, 4);
+  ctx.lineTo(-9, -4);
+  ctx.lineTo(-4, -0.5);
+  ctx.lineTo(0, -6.5);
+  ctx.lineTo(4, -0.5);
+  ctx.lineTo(9, -4);
+  ctx.lineTo(8, 4);
+  ctx.closePath();
+  ctx.fillStyle = '#f8c83c';
+  ctx.fill();
+  ctx.strokeStyle = '#6e430c';
+  ctx.lineWidth = 1.4;
+  ctx.lineJoin = 'round';
+  ctx.stroke();
+
+  ctx.fillStyle = '#e84d5f';
+  ctx.beginPath();
+  ctx.arc(0, 1, 1.8, 0, Math.PI * 2);
+  ctx.fill();
+
+  const tw = reducedMotion ? 0.85 : 0.45 + 0.55 * Math.abs(Math.sin(t * 0.005));
+  drawFourPointStar(ctx, 11, -5, 3.4, '#ffdf6b', tw);
+  drawFourPointStar(ctx, -11, -3, 2.5, '#fff3b0', 1 - tw * 0.4);
+  ctx.restore();
+}
+
+// Soft 2D Illustrated Fallback (ใช้เฉพาะเสี้ยววินาทีระหว่างโหลดภาพ PNG)
+function drawSoftFallbackChibi(ctx, ch, rect) {
+  const cx = rect.drawX + rect.drawW / 2;
+  const cy = rect.drawY + rect.drawH * 0.56;
+  ctx.save();
+  ctx.fillStyle = ch.color || '#b88424';
+  ctx.strokeStyle = '#3b2416';
+  ctx.lineWidth = 2;
+  ctx.beginPath();
+  ctx.ellipse(cx, cy + 12, 13, 14, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#fde6cd';
+  ctx.beginPath();
+  ctx.arc(cx, cy - 8, 14, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = ch.color || '#b88424';
+  ctx.beginPath();
+  ctx.ellipse(cx, cy - 19, 16, 8, -0.1, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#3b2416';
+  ctx.beginPath();
+  ctx.arc(cx - 4.5, cy - 7, 2.1, 0, Math.PI * 2);
+  ctx.arc(cx + 4.5, cy - 7, 2.1, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+}
+
+function measureNamePillWidth(ctx, name) {
+  ctx.font = 'bold 11.5px system-ui, sans-serif';
+  return Math.max(34, ctx.measureText(name).width + 14);
+}
+
+// ป้ายชื่อแบบแท็กแคปซูลพาร์ชเมนต์ขอบสีประจำตัว
+function drawNamePill(ctx, name, x, y, color, pillW) {
+  ctx.save();
+  ctx.font = 'bold 11.5px system-ui, sans-serif';
+  const pillH = 18;
+  const px = x - pillW / 2;
+  const py = y - pillH / 2;
+
+  ctx.fillStyle = 'rgba(48, 34, 18, 0.14)';
+  roundRect(ctx, px + 1, py + 1.5, pillW, pillH, 9);
+  ctx.fill();
+
+  ctx.fillStyle = 'rgba(255, 251, 242, 0.96)';
+  roundRect(ctx, px, py, pillW, pillH, 9);
+  ctx.fill();
+  ctx.strokeStyle = color || '#8b6f4e';
+  ctx.lineWidth = 1.65;
+  roundRect(ctx, px, py, pillW, pillH, 9);
+  ctx.stroke();
+
+  ctx.fillStyle = '#2d2115';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(name, x, y + 0.5);
+  ctx.textBaseline = 'alphabetic';
+  ctx.restore();
+}
+
+// แท็กจุดหมายระหว่างเดิน (เช่น → B85)
+function drawDestinationTag(ctx, label, x, y, color) {
+  ctx.save();
+  const text = `→ ${label}`;
+  ctx.font = 'bold 10px "JetBrains Mono", monospace';
+  const tw = ctx.measureText(text).width;
+  const w = tw + 10;
+  const h = 15;
+  const px = x - w / 2;
+  const py = y - h / 2;
+
+  ctx.fillStyle = color || '#8b6f4e';
+  roundRect(ctx, px, py, w, h, 7);
+  ctx.fill();
+  ctx.fillStyle = '#fffdf7';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText(text, x, y + 0.5);
+  ctx.textBaseline = 'alphabetic';
+  ctx.restore();
+}
+
+// วาดเฉพาะร่างตัวละคร + เงา (คืนค่าหัวสำหรับวางป้ายชื่อใน pass ถัดไปเพื่อหลบซ้อนอัตโนมัติ)
+function drawChibiBody(ctx, ch, t, reducedMotion) {
+  const x = ch.x;
+  const y = ch.y;
+  const walking = ch.wp && ch.wp.length > 0;
+  const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc);
+
+  // คำนวณความสูงเด้ง (เดิน + กระโดดหยิบของ + กระโดดดีใจครบ 100%)
+  let hop = 0;
+  let tilt = 0;
+  let sx = 1;
+  let sy = 1;
+
+  if (!reducedMotion) {
+    if (ch.cheerT > 0) {
+      // กระโดดดีใจ 2 จังหวะตอนเพิ่งแพ็คครบ 100%
+      const p = 1 - ch.cheerT;
+      hop = Math.abs(Math.sin(p * Math.PI * 2)) * 12;
+      sx = 1 - Math.sin(p * Math.PI * 2) * 0.05;
+      sy = 1 + Math.sin(p * Math.PI * 2) * 0.06;
+    } else if (ch.pickHop > 0) {
+      // กระโดดหยิบของเบา ๆ ตอนถึงเชลฟ์
+      const p = 1 - ch.pickHop;
+      const arc = Math.sin(p * Math.PI);
+      hop = arc * 8.5;
+      sx = 1 - arc * 0.04;
+      sy = 1 + arc * 0.05;
+    } else if (walking) {
+      // เดินพร้อมเฟรมก้าวขาจริง + เด้งเบา ๆ ให้ดูนุ่มเป็นธรรมชาติ
+      hop = Math.abs(Math.sin(ch.walkPhase)) * 3.0;
+      tilt = Math.sin(ch.walkPhase) * 0.04;
+      const squash = Math.cos(ch.walkPhase * 2) * 0.024;
+      sx = 1 + squash;
+      sy = 1 - squash;
+    } else {
+      const breath = Math.sin(t * 0.0026 + ch.idlePhase);
+      sx = 1 - breath * 0.012;
+      sy = 1 + breath * 0.02;
+    }
+  }
+
+  // เงาใต้ฝ่าเท้า — ย่อเบา ๆ ตามความสูงตอนก้าว/กระโดด
+  const shadowScale = Math.max(0.68, 1 - hop / 28);
+  ctx.save();
+  ctx.fillStyle = 'rgba(58, 38, 16, 0.21)';
+  ctx.beginPath();
+  ctx.ellipse(x, y + 1.5, 16 * shadowScale, 4.6 * shadowScale, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  const localRect = computeChibiSpriteRect(0, 0, CHIBI_DRAW_SIZE, CHIBI_SPRITE_METRICS);
+  const flip = Math.abs(ch.flipX) < 0.08 ? (ch.facing >= 0 ? 0.08 : -0.08) : ch.flipX;
+
+  ctx.save();
+  ctx.translate(x, y - hop);
+  ctx.rotate(tilt);
+  ctx.scale(flip * sx, sy);
+  if (sprite) {
+    const slot = selectSpriteFrameSlot({
+      walking: walking && !reducedMotion,
+      walkCycleIdx: ch.walkCycleIdx,
+      walkingNorth: ch.walkingNorth,
+      totalFrames: sprite.totalFrames,
+    });
+    ctx.drawImage(
+      sprite.img,
+      slot * sprite.frameW, 0, sprite.frameW, sprite.frameH,
+      localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH
+    );
+  } else {
+    drawSoftFallbackChibi(ctx, ch, localRect);
+  }
+  ctx.restore();
+
+  const worldHeadTop = y - hop + localRect.headTop;
+  return {
+    code: ch.code,
+    ch,
+    x,
+    desiredPillY: Math.max(14, worldHeadTop - 9),
+    pillW: measureNamePillWidth(ctx, ch.name),
+  };
+}
+
+// วาดป้ายชื่อแคปซูล + แท็ก → B85 / มงกุฎ 100% / ป๊อปอัพ +N หลังจัดหลบซ้อนแล้ว
+function drawChibiOverlays(ctx, bodyMeta, resolvedPillY, t, reducedMotion) {
+  const { ch, x, pillW } = bodyMeta;
+  const pillY = resolvedPillY;
+  drawNamePill(ctx, ch.name, x, pillY, ch.color, pillW);
+
+  const walking = ch.wp && ch.wp.length > 0;
+  const nearTop = pillY < 28;
+  let topAnchorY = pillY - 16;
+
+  // แท็กจุดหมายจิ๋วระหว่างเดิน (เช่น → B85) — ถ้าอยู่ใกล้ขอบบน (เชลฟ์ 8) วางข้างขวาป้ายชื่อแทนเพื่อไม่ทับกัน
+  if (walking && ch.walkingLabel) {
+    if (nearTop) {
+      drawDestinationTag(ctx, ch.walkingLabel, x + pillW / 2 + 26, pillY, ch.color);
+    } else {
+      drawDestinationTag(ctx, ch.walkingLabel, x, topAnchorY, ch.color);
+      topAnchorY -= 16;
+    }
+  } else if (ch.done) {
+    // มงกุฎทองฉลองเมื่อแพ็คครบ 100%
+    drawCompletionCrown(ctx, x, Math.max(9, topAnchorY), t, reducedMotion);
+    topAnchorY -= 16;
+  }
+
+  // ป๊อปอัพตอนหยิบสินค้าสำเร็จ (+1 / +2 / +3 ขวดยาทองเรืองแสง)
+  if (ch.pop > 0) {
+    const progress = 1 - ch.pop;
+    const popX = nearTop ? x + pillW / 2 + 18 : x;
+    const py = nearTop
+      ? Math.max(11, pillY - progress * 10)
+      : Math.max(12, topAnchorY - 2 - progress * 20);
+    const label = `+${Math.max(1, ch.popCount || 1)}`;
+    ctx.save();
+    ctx.globalAlpha = Math.min(1, ch.pop * 1.7);
+    ctx.fillStyle = '#f8c83c';
+    ctx.strokeStyle = '#5c3812';
+    ctx.lineWidth = 1.4;
+    ctx.beginPath();
+    ctx.arc(popX - 11, py, 5.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.stroke();
+    ctx.fillStyle = '#a06a32';
+    ctx.fillRect(popX - 13, py - 8, 4, 3);
+    ctx.font = 'bold 14.5px "JetBrains Mono", monospace';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 4;
+    ctx.lineJoin = 'round';
+    ctx.strokeStyle = 'rgba(255, 252, 242, 0.98)';
+    ctx.strokeText(label, popX - 2, py);
+    ctx.fillStyle = '#1b7a25';
+    ctx.fillText(label, popX - 2, py);
+    ctx.restore();
+  }
+}
+
+function drawParticles(ctx, particles) {
+  particles.forEach((pt) => {
+    const ratio = Math.max(0, pt.life / pt.maxLife);
+    if (pt.kind === 'dust') {
+      ctx.save();
+      ctx.globalAlpha = ratio * 0.45;
+      ctx.fillStyle = '#e7dcc5';
+      ctx.beginPath();
+      ctx.arc(pt.x, pt.y, pt.size * (1.35 - ratio * 0.45), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    } else {
+      drawFourPointStar(ctx, pt.x, pt.y, pt.size * (0.55 + ratio * 0.55), pt.color, ratio * 0.95);
+    }
+  });
+}
+
+function renderScene(ctx, L, chars, particles, zonesInData, w, H, t, reducedMotion) {
   const rb = L.roomBottom, dx = L.doorX;
-  // พื้นนอกอาคาร
-  tile(ctx, 0, 0, w, H, '#c8c2b0', 'rgba(88,82,62,0.055)', 22);
-  // ห้องคลัง
-  tile(ctx, 8, 8, w - 16, rb - 8, '#e8e2d4', 'rgba(105,90,62,0.06)', 18);
-  // ทางเดินย่อย (ระหว่างชั้นวาง)
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+
+  tile(ctx, 0, 0, w, H, '#ded6c3', 'rgba(98, 84, 58, 0.055)', 24);
+
+  ctx.save();
+  roundRect(ctx, 8, 8, w - 16, rb - 8, 10);
+  ctx.clip();
+  tile(ctx, 8, 8, w - 16, rb - 8, '#f4eee0', 'rgba(118, 96, 62, 0.06)', 20);
+
   Object.values(L.aisleRects || {}).forEach(ar =>
-    tile(ctx, ar.x, ar.y, ar.w, ar.h, '#ddd8c8', 'rgba(92,78,50,0.06)', 18)
+    tile(ctx, ar.x, ar.y, ar.w, ar.h, '#ebe2ce', 'rgba(105, 84, 52, 0.065)', 20)
   );
-  // ทางเดินหลัก
+
   const aisleTop = L.mainAisleY - 14;
-  tile(ctx, 10, aisleTop, w - 20, (rb - 10) - aisleTop, '#d8d2bf', 'rgba(92,78,50,0.07)', 18);
-  // เส้นกลางทางเดิน
-  ctx.strokeStyle = 'rgba(140,120,78,0.22)'; ctx.lineWidth = 1; ctx.setLineDash([8, 8]);
+  tile(ctx, 10, aisleTop, w - 20, (rb - 10) - aisleTop, '#e4d9c0', 'rgba(102, 82, 50, 0.075)', 20);
+
+  ctx.strokeStyle = 'rgba(148, 114, 62, 0.28)';
+  ctx.lineWidth = 1.25;
+  ctx.setLineDash([8, 7]);
   const midY = aisleTop + ((rb - 10) - aisleTop) / 2;
-  ctx.beginPath(); ctx.moveTo(12, midY); ctx.lineTo(w - 12, midY); ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(16, midY);
+  ctx.lineTo(w - 16, midY);
+  ctx.stroke();
   ctx.setLineDash([]);
-  ctx.fillStyle = 'rgba(100,85,55,0.5)';
-  ctx.font = '11px "system-ui", sans-serif'; ctx.textAlign = 'left';
-  ctx.fillText('ทางเดินหลัก', 16, L.mainAisleY - 17);
-  // ผนังห้อง
-  ctx.strokeStyle = '#b6ad97'; ctx.lineWidth = 4; ctx.strokeRect(8, 8, w - 16, rb - 8);
-  // ประตู
-  ctx.fillStyle = '#c8c2b0'; ctx.fillRect(dx - 26, rb - 10, 52, 16);
-  ctx.strokeStyle = '#a89472'; ctx.lineWidth = 2;
-  ctx.beginPath(); ctx.arc(dx - 26, rb + 2, 30, -Math.PI / 2, 0); ctx.stroke();
-  // ชั้นวาง A–K (top-down + location marks จากตัวละครที่กำลังสแกน)
+
+  ctx.fillStyle = 'rgba(105, 82, 48, 0.62)';
+  ctx.font = '600 11px system-ui, sans-serif';
+  ctx.textAlign = 'left';
+  ctx.fillText('ทางเดินหลัก', 18, L.mainAisleY - 17);
+  ctx.restore();
+
+  ctx.strokeStyle = '#8b6f4e';
+  ctx.lineWidth = 4.5;
+  roundRect(ctx, 8, 8, w - 16, rb - 8, 10);
+  ctx.stroke();
+  ctx.strokeStyle = 'rgba(255, 246, 224, 0.35)';
+  ctx.lineWidth = 1.2;
+  roundRect(ctx, 10.5, 10.5, w - 21, rb - 13, 8);
+  ctx.stroke();
+
+  ctx.fillStyle = '#e4d9c0';
+  ctx.fillRect(dx - 28, rb - 9, 56, 16);
+  ctx.fillStyle = '#c8aa7a';
+  roundRect(ctx, dx - 28, rb - 5, 56, 8, 3);
+  ctx.fill();
+  ctx.strokeStyle = '#8b6f4e';
+  ctx.lineWidth = 1.8;
+  ctx.beginPath();
+  ctx.arc(dx - 26, rb + 2, 28, -Math.PI / 2, 0);
+  ctx.stroke();
+
   Object.entries(L.shelfRects).forEach(([z, r]) => {
     const marks = chars
       .filter(ch => ch.targetZone === z && ch.targetShelf)
       .map(ch => ({ shelf: ch.targetShelf, level: ch.targetLevel, color: ch.color, code: ch.targetLocation }));
     drawShelfTop(ctx, z, r, zonesInData.has(z), marks.length ? marks : null);
   });
-  // โซนนอกอาคาร
+
   Object.entries(L.areaRects).forEach(([z, r]) => drawArea(ctx, z, r, zonesInData.has(z)));
-  ctx.fillStyle = 'rgba(70,70,60,0.5)'; ctx.font = '11px "system-ui", sans-serif';
-  ctx.textAlign = 'right'; ctx.fillText('พื้นที่นอกอาคาร', w - 12, rb + 14);
-  // ตัวละคร (เรียงตาม y)
-  [...chars].sort((a, b) => a.y - b.y).forEach(ch => drawChar(ctx, ch));
+  ctx.fillStyle = 'rgba(84, 72, 52, 0.62)';
+  ctx.font = '600 11px system-ui, sans-serif';
+  ctx.textAlign = 'right';
+  ctx.fillText('พื้นที่นอกอาคาร', w - 16, rb + 14);
+
+  // ฝุ่นเดินด้านหลังตัวละคร
+  drawParticles(ctx, particles.filter(p => p.kind === 'dust'));
+
+  // Pass 1: วาดร่างตัวละครเรียงตาม y เพื่อ depth sorting ที่ถูกต้อง
+  const sortedChars = [...chars].sort((a, b) => a.y - b.y);
+  const bodyMetas = sortedChars.map(ch => drawChibiBody(ctx, ch, t, reducedMotion));
+
+  // Pass 2: จัดหลบป้ายชื่อไม่ให้ทับกันแล้วค่อยวาดป้ายชื่อ / → B85 / มงกุฎ / +N ด้านบนสุด
+  const resolvedYMap = resolveNamePillLayout(
+    bodyMetas.map(m => ({ code: m.code, x: m.x, y: m.desiredPillY, width: m.pillW }))
+  );
+  bodyMetas.forEach(m => {
+    drawChibiOverlays(ctx, m, resolvedYMap.get(m.code) ?? m.desiredPillY, t, reducedMotion);
+  });
+
+  // ประกายดาวเวทมนตร์ด้านหน้าสุด
+  drawParticles(ctx, particles.filter(p => p.kind !== 'dust'));
 }
 
-// ── Prototype: ตัวการ์ตูน 8-bit เดินตามผังคลังจริงไปโซนที่กำลังหยิบ ──
+// ── มุมมองคลังจำลอง 2D Chibi Fantasy (ผังจริง · อ่านอย่างเดียว ไม่แตะ flow) ──
 function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
   const wrapRef = useRef(null);
   const canvasRef = useRef(null);
   const [w, setW] = useState(900);
-  const H = 430;
+  const H = 460;
 
   const skuZone = {}, skuLocation = {};
   Object.values(catalogByPacker).forEach(items => items.forEach(it => {
@@ -496,7 +731,6 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
   }));
   const zonesInData = new Set(Object.values(skuZone).filter(z => z !== '?'));
 
-  // โซนที่แต่ละพนักงานรับผิดชอบ → ใช้เดินวน (idle) อิสระจากกัน
   const packerZones = {};
   packers.forEach(p => {
     const zs = [];
@@ -508,24 +742,88 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
   });
 
   const charsRef = useRef(null);
+  const particlesRef = useRef([]);
   const layoutRef = useRef(null);
   const prevProgRef = useRef({});
   const dataRef = useRef({});
   const activeRunKeysByPacker = Object.fromEntries(packers.map(p => [p.code, new Set(p.activeRunKeys || [])]));
-  dataRef.current = { boxes, skuZone, skuLocation, packerZones, activeRunKeysByPacker };
+  dataRef.current = { packers, boxes, skuZone, skuLocation, packerZones, activeRunKeysByPacker };
+
+  const spawnSparkles = (x, y, accentColor, count = 6, goldOnly = false) => {
+    for (let s = 0; s < count; s++) {
+      const ang = (Math.PI * 2 * s) / count + Math.random() * 0.45;
+      const spd = 22 + Math.random() * 28;
+      particlesRef.current.push({
+        kind: 'sparkle',
+        x: x + Math.cos(ang) * 8,
+        y: y - 34 + Math.sin(ang) * 8,
+        vx: Math.cos(ang) * spd,
+        vy: Math.sin(ang) * spd - 20,
+        size: 3.6 + Math.random() * 2.4,
+        color: goldOnly || s % 2 === 0 ? '#ffd95a' : accentColor,
+        life: goldOnly ? 820 : 660,
+        maxLife: goldOnly ? 820 : 660,
+      });
+    }
+  };
+
+  const triggerArrivalPick = (ch, delta) => {
+    const add = Math.max(1, Number(delta) || 1);
+    ch.popCount = (ch.pop > 0 ? (ch.popCount || 0) : 0) + add;
+    ch.pop = 1;
+    ch.pickHop = 1;
+    ch.walkingLabel = '';
+    spawnSparkles(ch.x, ch.y, ch.color, 6, false);
+  };
+
+  // Sync metadata/progress (ชื่อ สี สถานะครบ 100%) เข้า charsRef แบบเรียลไทม์ + ตรวจจับจังหวะเพิ่งครบ 100% เพื่อกระโดดดีใจ
+  useEffect(() => {
+    if (!charsRef.current || !layoutRef.current) return;
+    const now = performance.now();
+    const prevByCode = new Map(charsRef.current.map(c => [c.code, c]));
+    charsRef.current = packers.map((p, i) => {
+      const existing = prevByCode.get(p.code);
+      if (existing) {
+        const justCompleted = !existing.done && p.done;
+        existing.name = p.name;
+        existing.color = p.color;
+        existing.avatarSrc = p.avatarSrc;
+        existing.sheetSrc = p.sheetSrc;
+        existing.done = p.done;
+        existing.pct = p.pct;
+        if (justCompleted) {
+          existing.cheerT = 1;
+          spawnSparkles(existing.x, existing.y, existing.color, 10, true);
+        }
+        return existing;
+      }
+      const homePt = layoutRef.current.home[i] || { x: w / 2, y: layoutRef.current.mainAisleY, face: 1 };
+      return {
+        code: p.code, name: p.name, color: p.color, avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc,
+        done: p.done, pct: p.pct,
+        x: homePt.x, y: layoutRef.current.mainAisleY,
+        facing: 1, baseFacing: 1, flipX: 1,
+        walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
+        idlePhase: i * 1.35, nextGlanceAt: now + 5000 + i * 1300, glanceUntil: 0,
+        dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
+        targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
+        lastActive: 0, cur: 'home', wp: [],
+      };
+    });
+  }, [packers, w]);
 
   useEffect(() => {
-    const el = wrapRef.current; if (!el) return;
+    const el = wrapRef.current;
+    if (!el) return;
     const ro = new ResizeObserver(() => setW(el.clientWidth || 900));
     setW(el.clientWidth || 900);
-    ro.observe(el); return () => ro.disconnect();
+    ro.observe(el);
+    return () => ro.disconnect();
   }, []);
 
-  // ตรวจจับการสแกน → ตั้งเป้าหมายโซน
+  // ตรวจจับการสแกน → ตั้งเป้าหมาย 2 จังหวะ (เดินพร้อม → B85 · ถึงแล้วค่อยเด้ง +N และประกายเวท)
   useEffect(() => {
-    const chars = charsRef.current; if (!chars || !layoutRef.current) return;
     const { boxes, skuZone, skuLocation, activeRunKeysByPacker } = dataRef.current;
-    const standPos = layoutRef.current.standPos;
     const prev = prevProgRef.current;
     const cur = {};
     Object.entries(scanProgress).forEach(([boxId, items]) => {
@@ -537,22 +835,49 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
         if (activeRuns?.has(effectivePicklistRunKey(box, it))) cur[boxId][it.sku] = it.got;
       });
     });
+
+    const chars = charsRef.current;
+    if (!chars || !layoutRef.current) {
+      // ตั้ง baseline ตอน mount แม้ game loop จะยังรันถัดไป → การสแกนครั้งแรกจะอนิเมททันทีไม่ถูกกลืน
+      prevProgRef.current = cur;
+      return;
+    }
+
+    const standPos = layoutRef.current.standPos;
     Object.entries(cur).forEach(([boxId, m]) => {
       if (!(boxId in prev)) return; // ลังที่เพิ่งโผล่/ข้อมูลค้าง → ตั้ง baseline เฉย ๆ ไม่อนิเมท
-      const code = boxes.find(b => b.id === boxId)?.packer?.code; if (!code) return;
+      const code = boxes.find(b => b.id === boxId)?.packer?.code;
+      if (!code) return;
       const pm = prev[boxId];
       Object.entries(m).forEach(([sku, got]) => {
-        if (got > (pm[sku] || 0)) {
+        const delta = got - (pm[sku] || 0);
+        if (delta > 0) {
           const zone = skuZone[sku];
-          const loc  = (skuLocation && skuLocation[sku]) || '';
-          const lm   = loc.match(/^[A-Za-z]+(\d)(\d)?/);
-          const ch   = chars.find(c => c.code === code);
+          const loc = (skuLocation && skuLocation[sku]) || '';
+          const lm = loc.match(/^[A-Za-z]+(\d)(\d)?/);
+          const ch = chars.find(c => c.code === code);
           if (ch && zone && standPos[zone]) {
-            ch.targetZone     = zone;
+            const nextShelf = lm ? parseInt(lm[1], 10) : null;
+            const nextLevel = lm && lm[2] ? parseInt(lm[2], 10) : null;
+            const nextKey = `${zone}:${nextShelf || ''}`;
+            const alreadyAtTarget = (!ch.wp || ch.wp.length === 0) && (
+              OUTSIDE_SET.has(zone) ? ch.cur.startsWith(`${zone}:`) : ch.cur === nextKey
+            );
+
+            ch.targetZone = zone;
             ch.targetLocation = loc;
-            ch.targetShelf    = lm ? parseInt(lm[1]) : null;
-            ch.targetLevel    = lm && lm[2] ? parseInt(lm[2]) : null;
-            ch.lastActive = performance.now(); ch.pop = 1;
+            ch.targetShelf = nextShelf;
+            ch.targetLevel = nextLevel;
+            ch.lastActive = performance.now();
+
+            if (alreadyAtTarget) {
+              // อยู่เชลฟ์/โซนเป้าหมายอยู่แล้ว → กระโดดหยิบของ + เด้ง +1/+2/+3 ทันที
+              triggerArrivalPick(ch, delta);
+            } else {
+              // ต้องเดินไปเชลฟ์ใหม่ → โชว์แท็ก → B85 ระหว่างเดิน และเก็บยอดไว้เด้งตอนเดินถึง
+              ch.walkingLabel = loc || zone;
+              ch.pendingPopCount = (ch.pendingPopCount || 0) + delta;
+            }
           }
         }
       });
@@ -560,82 +885,250 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
     prevProgRef.current = cur;
   }, [scanProgress]);
 
-  // เกมลูป
+  // เกมลูป (HiDPI smooth rendering + Sprite Sheet walk cycle + 2-Stage Scan + Smart Overlap)
   useEffect(() => {
-    const canvas = canvasRef.current; if (!canvas) return;
-    canvas.width = w; canvas.height = H;
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    canvas.width = Math.round(w * dpr);
+    canvas.height = Math.round(H * dpr);
     const ctx = canvas.getContext('2d');
-    ctx.imageSmoothingEnabled = false; // ไม่ blur tile pixel art ตอน scale
-    layoutRef.current = buildLayout(w, H, packers.length);
+    ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+    ctx.imageSmoothingEnabled = true;
+    ctx.imageSmoothingQuality = 'high';
+    const nextLayout = buildLayout(w, H, packers.length);
+    layoutRef.current = nextLayout;
 
+    // จัดกลุ่มผู้ที่อยู่ในโซนนอกอาคารเดียวกันเพื่อกระจายยืนเรียงข้างกันไม่ให้ทับกัน
+    const buildOutsideIndexMap = (charsList, layout) => {
+      const pzNow = dataRef.current.packerZones || {};
+      const byZone = new Map();
+      charsList.forEach((c) => {
+        const baseZone = (pzNow[c.code] || [])[0];
+        const want = (c.targetZone && layout.standPos[c.targetZone]) ? c.targetZone
+          : (baseZone && layout.standPos[baseZone] ? baseZone : 'home');
+        if (OUTSIDE_SET.has(want)) {
+          if (!byZone.has(want)) byZone.set(want, []);
+          byZone.get(want).push(c.code);
+        }
+      });
+      const out = new Map();
+      byZone.forEach((codes, zone) => {
+        codes.sort();
+        const zoneW = layout.areaRects?.[zone]?.w || 140;
+        codes.forEach((code, idx) => {
+          out.set(`${zone}:${code}`, computeOutsideZoneSlotOffset(idx, codes.length, zoneW));
+        });
+      });
+      return out;
+    };
+
+    const resolveDest = (ch, i, layout, outsideOffsets) => {
+      const pzNow = dataRef.current.packerZones || {};
+      const baseZone = (pzNow[ch.code] || [])[0];
+      const want = (ch.targetZone && layout.standPos[ch.targetZone]) ? ch.targetZone
+        : (baseZone && layout.standPos[baseZone] ? baseZone : 'home');
+      const outsideShift = OUTSIDE_SET.has(want) ? (outsideOffsets.get(`${want}:${ch.code}`) || 0) : 0;
+      const wantKey = want === 'home'
+        ? 'home'
+        : OUTSIDE_SET.has(want)
+          ? `${want}:${Math.round(outsideShift)}`
+          : `${want}:${ch.targetShelf || ''}`;
+      let dest = want === 'home'
+        ? { x: (layout.home[i] || { x: w / 2 }).x, y: layout.mainAisleY, face: 1 }
+        : { ...layout.standPos[want] };
+      if (OUTSIDE_SET.has(want)) {
+        dest.x += outsideShift;
+      } else if (want !== 'home' && ch.targetShelf) {
+        const sr = layout.shelfRects?.[want];
+        if (sr) {
+          const nB = N_BAYS[want] || N_BAYS.default;
+          const h16 = Math.max(15, Math.min(21, sr.h * 0.085));
+          const bH = (sr.h - h16) / nB;
+          const idx = nB - ch.targetShelf;
+          if (idx >= 0 && idx < nB) dest.y = sr.y + h16 + idx * bH + bH / 2;
+        }
+      }
+      return { want, wantKey, dest };
+    };
+
+    const nowInit = performance.now();
     if (!charsRef.current) {
-      charsRef.current = packers.map((p, i) => ({
-        code: p.code, name: p.name, color: p.color,
-        style: PACKER_STYLES[p.code] || {},
-        x: layoutRef.current.home[i].x, y: layoutRef.current.mainAisleY, facing: 1, dir: 'S',
-        frame: 0, frameT: 0, pop: 0,
+      const initialChars = packers.map((p, i) => ({
+        code: p.code, name: p.name, color: p.color, avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc,
+        done: p.done, pct: p.pct,
+        x: nextLayout.home[i].x, y: nextLayout.mainAisleY,
+        facing: 1, baseFacing: 1, flipX: 1,
+        walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
+        idlePhase: i * 1.35, nextGlanceAt: nowInit + 5500 + i * 1400, glanceUntil: 0,
+        dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
-        lastActive: 0, cur: 'home', wp: [], wanderZone: null, nextWander: 0,
+        lastActive: 0, cur: 'home', wp: [],
       }));
+      const outsideOffsets = buildOutsideIndexMap(initialChars, nextLayout);
+      initialChars.forEach((ch, i) => {
+        const { wantKey, dest } = resolveDest(ch, i, nextLayout, outsideOffsets);
+        ch.x = dest.x;
+        ch.y = dest.y;
+        ch.cur = wantKey;
+        if (dest.face) { ch.facing = dest.face; ch.baseFacing = dest.face; ch.flipX = dest.face; }
+      });
+      charsRef.current = initialChars;
+    } else {
+      const outsideOffsets = buildOutsideIndexMap(charsRef.current, nextLayout);
+      charsRef.current.forEach((ch, i) => {
+        const { wantKey, dest } = resolveDest(ch, i, nextLayout, outsideOffsets);
+        ch.x = dest.x;
+        ch.y = dest.y;
+        ch.cur = wantKey;
+        ch.wp = [];
+        ch.walkingLabel = '';
+        if (dest.face) { ch.facing = dest.face; ch.baseFacing = dest.face; }
+      });
     }
+
+    const reducedMotion = Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)')?.matches);
 
     let raf, t0 = performance.now();
     const loop = (t) => {
-      const dt = Math.min(50, t - t0); t0 = t;
+      const dt = Math.min(50, t - t0);
+      t0 = t;
       const chars = charsRef.current;
-        const { standPos, mainAisleY, home, roomBottom, doorX } = layoutRef.current;
+      const particles = particlesRef.current;
+      const layout = layoutRef.current;
+      const { mainAisleY, roomBottom, doorX } = layout;
+      const outsideOffsets = buildOutsideIndexMap(chars, layout);
 
-      const pz = dataRef.current.packerZones || {};
       chars.forEach((ch, i) => {
-        const baseZone = (pz[ch.code] || [])[0];
-        // ยืนที่โซนของสินค้าที่หยิบล่าสุด ไม่กลับบ้าน — เปลี่ยนเมื่อหยิบสินค้าคนละ location เท่านั้น
-        const want = (ch.targetZone && standPos[ch.targetZone]) ? ch.targetZone
-          : (baseZone && standPos[baseZone] ? baseZone : 'home'); // ยังไม่เคยหยิบ → ยืนโซนหลัก
-        if (want !== ch.cur) {
-          ch.cur = want;
-          let dest = want === 'home' ? { x: (home[i] || { x: w / 2 }).x, y: mainAisleY } : standPos[want];
-          // ถ้ารู้ shelf ที่แน่นอน → เดินไปตรง bay นั้นตาม Y จริง (top-down)
-          if (want !== 'home' && ch.targetShelf && !OUTSIDE_SET.has(want)) {
-            const sr = layoutRef.current.shelfRects?.[want];
-            if (sr) {
-              const nB  = N_BAYS[want] || N_BAYS.default;
-              const h16 = Math.max(14, Math.min(20, sr.h * 0.075));
-              const bH  = (sr.h - h16) / nB;
-              const idx = nB - ch.targetShelf;
-              if (idx >= 0 && idx < nB) dest = { x: standPos[want].x, y: sr.y + h16 + idx * bH + bH / 2 };
-            }
-          }
+        const { want, wantKey, dest } = resolveDest(ch, i, layout, outsideOffsets);
+        if (wantKey !== ch.cur) {
+          ch.cur = wantKey;
           const curOutside = ch.y > roomBottom;
           const destOutside = want !== 'home' && OUTSIDE_SET.has(want);
+          const sameIndoorAisle = !curOutside && !destOutside && Math.abs(ch.x - dest.x) < 28;
+          const sameOutsideZone = curOutside && destOutside && Math.abs(ch.y - dest.y) < 30;
           const wp = [];
-          // ออกจากนอกอาคาร → กลับเข้าประตูก่อน
-          if (curOutside) { wp.push({ x: doorX, y: ch.y }, { x: doorX, y: mainAisleY }); }
-          else { wp.push({ x: ch.x, y: mainAisleY }); }
-          if (destOutside) {
-            // เดินไปประตู → ออกนอก → ถึงโซน
-            wp.push({ x: doorX, y: mainAisleY }, { x: doorX, y: roomBottom + 18 }, { x: dest.x, y: dest.y });
+          if (sameIndoorAisle || sameOutsideZone) {
+            wp.push({ x: dest.x, y: dest.y });
           } else {
-            // ในห้อง: แนวนอนตามทางเดินหลัก → ขึ้นทางเดินย่อย
-            wp.push({ x: dest.x, y: mainAisleY }, { x: dest.x, y: dest.y });
+            if (curOutside) {
+              wp.push({ x: doorX, y: ch.y }, { x: doorX, y: mainAisleY });
+            } else {
+              wp.push({ x: ch.x, y: mainAisleY });
+            }
+            if (destOutside) {
+              wp.push({ x: doorX, y: mainAisleY }, { x: doorX, y: roomBottom + 20 }, { x: dest.x, y: dest.y });
+            } else {
+              wp.push({ x: dest.x, y: mainAisleY }, { x: dest.x, y: dest.y });
+            }
           }
+          // คำนวณระยะทางรวมเพื่อตั้งสปีดอัตโนมัติ (140–240 px/s)
+          let pathLen = 0;
+          let px = ch.x, py = ch.y;
+          wp.forEach((pt) => {
+            pathLen += Math.hypot(pt.x - px, pt.y - py);
+            px = pt.x; py = pt.y;
+          });
+          ch.walkSpeed = computeWalkSpeed(pathLen);
           ch.wp = wp;
+          ch.glanceUntil = 0;
         }
+
         if (ch.wp.length) {
           const tp = ch.wp[0];
           const dx = tp.x - ch.x, dy = tp.y - ch.y, dist = Math.hypot(dx, dy);
-          const sp = (dt / 1000) * 100;
-          if (dist <= sp || dist < 1.5) { ch.x = tp.x; ch.y = tp.y; ch.wp.shift(); if (!ch.wp.length) ch.frame = 0; }
-          else {
-            ch.x += dx / dist * sp; ch.y += dy / dist * sp;
-            if (Math.abs(dx) > Math.abs(dy)) ch.facing = dx > 0 ? 1 : -1;
-            ch.dir = dirFromVec(dx, dy); // 8 ทิศสำหรับ sprite
-            ch.frameT += dt; if (ch.frameT > 120) { ch.frame = (ch.frame + 1) % 4; ch.frameT = 0; }
+          const sp = (dt / 1000) * (ch.walkSpeed || 160);
+          if (dist <= sp || dist < 1.5) {
+            ch.x = tp.x;
+            ch.y = tp.y;
+            ch.wp.shift();
+            if (!ch.wp.length) {
+              ch.walkingNorth = false;
+              ch.walkCycleIdx = 0;
+              ch.walkStepT = 0;
+              if (dest.face) { ch.facing = dest.face; ch.baseFacing = dest.face; }
+              // ถึงเชลฟ์เป้าหมายแล้ว → กระโดดหยิบของ + เด้ง +N และประกายเวท
+              if (ch.pendingPopCount > 0) {
+                const amt = ch.pendingPopCount;
+                ch.pendingPopCount = 0;
+                triggerArrivalPick(ch, amt);
+              } else {
+                ch.walkingLabel = '';
+              }
+            }
+          } else {
+            ch.x += (dx / dist) * sp;
+            ch.y += (dy / dist) * sp;
+            if (Math.abs(dx) > 0.5) ch.facing = dx > 0 ? 1 : -1;
+            ch.walkingNorth = dy < 0 && Math.abs(dy) >= Math.abs(dx);
+
+            const stepInterval = Math.max(105, Math.min(155, 19500 / (ch.walkSpeed || 160)));
+            ch.walkPhase += (dt / stepInterval) * (Math.PI / 2);
+            ch.walkStepT += dt;
+            if (ch.walkStepT >= stepInterval) {
+              ch.walkStepT -= stepInterval;
+              ch.walkCycleIdx = (ch.walkCycleIdx + 1) % 4;
+              if (!reducedMotion && (ch.walkCycleIdx === 1 || ch.walkCycleIdx === 3)) {
+                particles.push({
+                  kind: 'dust',
+                  x: ch.x - (dx / dist) * 5 + (Math.random() - 0.5) * 4,
+                  y: ch.y - 1 + (Math.random() - 0.5) * 2,
+                  vx: -(dx / dist) * 10,
+                  vy: -7 - Math.random() * 6,
+                  size: 3 + Math.random() * 1.8,
+                  life: 360,
+                  maxLife: 360,
+                });
+              }
+            }
           }
-        } else ch.frame = 0;
-        if (ch.pop > 0) ch.pop = Math.max(0, ch.pop - dt / 800);
+        } else {
+          ch.walkPhase *= Math.max(0, 1 - dt * 0.015);
+          ch.walkingNorth = false;
+          ch.walkCycleIdx = 0;
+          ch.walkStepT = 0;
+          if (ch.pendingPopCount > 0) {
+            const amt = ch.pendingPopCount;
+            ch.pendingPopCount = 0;
+            triggerArrivalPick(ch, amt);
+          }
+
+          // พฤติกรรมตอนว่าง (Idle): เหลียวมองซ้าย-ขวาเบา ๆ นาน ๆ ทีโดยยืนนิ่งที่เชลฟ์เดิม
+          if (!reducedMotion && ch.pickHop <= 0 && ch.cheerT <= 0) {
+            if (ch.glanceUntil > 0 && t >= ch.glanceUntil) {
+              ch.glanceUntil = 0;
+              ch.facing = ch.baseFacing || 1;
+              ch.nextGlanceAt = t + 5500 + Math.random() * 4500;
+            } else if (ch.glanceUntil === 0 && t >= ch.nextGlanceAt) {
+              ch.facing = -(ch.baseFacing || 1);
+              ch.glanceUntil = t + 1350;
+            }
+          }
+        }
+
+        // พลิกซ้าย-ขวาแบบนุ่มนวล
+        ch.flipX += (ch.facing - ch.flipX) * Math.min(1, dt * 0.018);
+        if (ch.pop > 0) {
+          ch.pop = Math.max(0, ch.pop - dt / 1150);
+          if (ch.pop === 0) ch.popCount = 0;
+        }
+        if (ch.pickHop > 0) ch.pickHop = Math.max(0, ch.pickHop - dt / 340);
+        if (ch.cheerT > 0) ch.cheerT = Math.max(0, ch.cheerT - dt / 880);
       });
 
-      renderScene(ctx, layoutRef.current, chars, zonesInData, w, H);
+      for (let i = particles.length - 1; i >= 0; i--) {
+        const pt = particles[i];
+        pt.life -= dt;
+        if (pt.life <= 0) {
+          particles.splice(i, 1);
+          continue;
+        }
+        pt.x += (pt.vx * dt) / 1000;
+        pt.y += (pt.vy * dt) / 1000;
+        if (pt.kind === 'sparkle') pt.vy += (28 * dt) / 1000;
+      }
+
+      renderScene(ctx, layout, chars, particles, zonesInData, w, H, t, reducedMotion);
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
@@ -644,11 +1137,16 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
 
   return (
     <div ref={wrapRef} style={{ marginBottom: 24 }}>
-      <div style={{ fontFamily: 'system-ui', fontSize: 24, fontWeight: 700, marginBottom: 8 }}>
-        👤 มุมมองพนักงาน<span style={{ fontFamily: 'system-ui', fontSize: 14, color: 'var(--mute)' }}></span>
+      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+        <div style={{ fontFamily: 'system-ui', fontSize: 24, fontWeight: 700 }}>
+          👤 มุมมองพนักงาน
+        </div>
+        <div style={{ fontFamily: 'system-ui', fontSize: 13, color: 'var(--mute)' }}>
+          กิลด์คลังยา Anin · อัปเดตตำแหน่งตามการสแกนแบบเรียลไทม์
+        </div>
       </div>
-      <div style={{ border: '2px solid var(--line)', borderRadius: 14, overflow: 'hidden', boxShadow: '3px 3px 0 var(--line)', lineHeight: 0 }}>
-        <canvas ref={canvasRef} style={{ width: '100%', height: H, display: 'block', imageRendering: 'pixelated' }} />
+      <div style={{ border: '2px solid var(--line)', borderRadius: 14, overflow: 'hidden', boxShadow: '3px 3px 0 var(--line)', lineHeight: 0, background: '#ded6c3' }}>
+        <canvas ref={canvasRef} style={{ width: '100%', height: H, display: 'block' }} />
       </div>
     </div>
   );
@@ -701,14 +1199,29 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
     const got = gotClosed + gotInProgress;
 
     const pct = need > 0 ? got / need : 0;
-    const color = PACKER_COLORS[i % PACKER_COLORS.length];
+    const avatar = getPackerAvatar(p.code, i);
+    const done = isPackerComplete(need, got);
 
-    return { ...p, need, got, pct, color, closedBoxes: myBoxes.length, skuCount: assigned.length, activeRunKeys: [...activeRuns] };
+    return {
+      ...p,
+      need,
+      got,
+      pct,
+      done,
+      color: avatar.color,
+      accentSoft: avatar.accentSoft,
+      avatarSrc: avatar.src,
+      sheetSrc: avatar.sheetSrc,
+      guildTitle: avatar.title,
+      closedBoxes: myBoxes.length,
+      skuCount: assigned.length,
+      activeRunKeys: [...activeRuns],
+    };
   });
 
   const totalNeed = packerStats.reduce((s, p) => s + p.need, 0);
-  const totalGot  = packerStats.reduce((s, p) => s + p.got, 0);
-  const totalPct  = totalNeed > 0 ? totalGot / totalNeed : 0;
+  const totalGot = packerStats.reduce((s, p) => s + p.got, 0);
+  const totalPct = totalNeed > 0 ? totalGot / totalNeed : 0;
   const currentClosedCount = boxes.filter(box => {
     if (!(box.status === 'closed' || box.status === 'exported')) return false;
     const activeRuns = activeRunsByPacker[box.packer?.code];
@@ -728,13 +1241,13 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
         </div>
       </div>
 
-      {/* prototype: มุมมองคลังจำลอง 8-bit (ผังจริง) */}
+      {/* มุมมองคลังจำลอง 2D Chibi Fantasy (ผังจริง) */}
       {hasCatalog && (
         <WarehouseScene packers={packerStats} catalogByPacker={catalogByPacker} boxes={boxes} scanProgress={scanProgress} />
       )}
 
       {/* summary row */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 20, marginBottom: 28, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 20, marginBottom: 20, flexWrap: 'wrap' }}>
         <div style={{ fontFamily: 'system-ui', fontSize: 26, fontWeight: 700 }}>📦 ภาพรวมรายคน</div>
       </div>
 
@@ -743,21 +1256,72 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
           ยังไม่มีข้อมูล · กรุณานำเข้ารายการเบิกสินค้าและกด 🔀 สุ่มใหม่ก่อน
         </div>
       ) : (
-        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(200px, 1fr))', gap: 20 }}>
+        <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 16 }}>
           {packerStats.map(p => (
             <div key={p.code} style={{
-              border: '2px solid var(--line)',
-              borderRadius: 14,
-              padding: '20px 16px',
-              background: 'white',
-              boxShadow: '3px 3px 0 var(--line)',
-              display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 10,
+              border: `2px solid ${p.done ? '#c9921e' : 'var(--line)'}`,
+              borderRadius: 16,
+              padding: '18px 16px 20px',
+              background: p.done ? 'linear-gradient(180deg, #fffdf4 0%, #ffffff 42%)' : 'white',
+              boxShadow: p.done
+                ? '3px 3px 0 #b88424, 0 0 0 3px rgba(245, 213, 71, 0.28)'
+                : '3px 3px 0 var(--line)',
+              display: 'flex', flexDirection: 'column', alignItems: 'center', gap: 8,
+              transition: 'box-shadow 0.25s ease, border-color 0.25s ease',
             }}>
-              <div style={{ fontFamily: 'system-ui', fontSize: 22, fontWeight: 700, color: p.color }}>{p.name}</div>
-              <div style={{ fontFamily: 'JetBrains Mono', fontSize: 11, color: 'var(--mute)' }}>{p.code}</div>
+              {/* เหรียญพาร์ชเมนต์ Chibi + แบดจ์ฉลองครบ 100% */}
+              <div style={{ position: 'relative', marginBottom: 2 }}>
+                <div style={{
+                  width: 88, height: 88,
+                  borderRadius: '50%',
+                  background: `radial-gradient(circle at 50% 38%, #fffdf8 0%, ${p.accentSoft} 100%)`,
+                  border: `2.5px solid ${p.done ? '#d49b2a' : p.color}`,
+                  boxShadow: `inset 0 2px 6px rgba(92, 62, 24, 0.10), 0 2px 0 rgba(42, 42, 42, 0.10)`,
+                  display: 'flex', alignItems: 'center', justifyContent: 'center',
+                  overflow: 'hidden',
+                }}>
+                  <img
+                    src={p.avatarSrc}
+                    alt={`${p.name} (${p.guildTitle})`}
+                    width={80}
+                    height={80}
+                    onError={(e) => {
+                      if (!e.currentTarget.src.endsWith(DEFAULT_AVATAR_SRC)) {
+                        e.currentTarget.src = DEFAULT_AVATAR_SRC;
+                      }
+                    }}
+                    style={{ width: 80, height: 80, objectFit: 'contain', display: 'block', userSelect: 'none' }}
+                  />
+                </div>
+                {p.done && (
+                  <div style={{
+                    position: 'absolute',
+                    top: -6,
+                    right: -18,
+                    background: 'linear-gradient(135deg, #ffe270 0%, #f5be2e 100%)',
+                    color: '#4f3006',
+                    border: '1.5px solid #96640c',
+                    borderRadius: 999,
+                    padding: '2px 8px',
+                    fontFamily: 'system-ui',
+                    fontSize: 11,
+                    fontWeight: 700,
+                    lineHeight: 1.2,
+                    boxShadow: '0 2px 4px rgba(105, 68, 12, 0.22)',
+                    whiteSpace: 'nowrap',
+                  }}>
+                    👑 ครบแล้ว!
+                  </div>
+                )}
+              </div>
+
+              <div style={{ textAlign: 'center', lineHeight: 1.2 }}>
+                <div style={{ fontFamily: 'system-ui', fontSize: 22, fontWeight: 700, color: p.color }}>{p.name}</div>
+                <div style={{ fontFamily: 'JetBrains Mono', fontSize: 11, color: 'var(--mute)', marginTop: 2 }}>{p.code}</div>
+              </div>
 
               {/* doughnut + center text */}
-              <div style={{ position: 'relative', width: 130, height: 130 }}>
+              <div style={{ position: 'relative', width: 130, height: 130, marginTop: 2 }}>
                 <Doughnut pct={p.pct} color={p.color} />
                 <div style={{
                   position: 'absolute', inset: 0,
@@ -785,8 +1349,8 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
               <div style={{ width: '100%', height: 6, background: '#e8e8e0', borderRadius: 99, overflow: 'hidden' }}>
                 <div style={{
                   height: '100%', borderRadius: 99,
-                  background: p.color,
-                  width: `${Math.round(p.pct * 100)}%`,
+                  background: p.done ? 'linear-gradient(90deg, #e8a725 0%, #f5d547 100%)' : p.color,
+                  width: `${Math.round(Math.min(p.pct, 1) * 100)}%`,
                   transition: 'width 0.5s ease',
                 }} />
               </div>
