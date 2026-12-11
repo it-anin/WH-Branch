@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   AGENT_SYNC_COOLDOWN_MS,
@@ -185,4 +188,12 @@ test('Agent settledBoxIds, catalogByPacker, and barcode merge maintain exact par
   const sigAfter = catalogSig(merged.items);
   assert.equal(merged.changed, true);
   assert.equal(sigAfter, sigBefore);
+});
+
+test('AgentSyncPanel uses updated primary button label and omits settled box dedup suffix from ok chip', () => {
+  const panelPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/components/AgentSyncPanel.jsx');
+  const source = fs.readFileSync(panelPath, 'utf8');
+  assert.match(source, /🔄 ดึงข้อมูลทุก Report \(ทั้งหมด\)/);
+  assert.doesNotMatch(source, /ดึงข้อมูลทั้งหมดจาก SQL \(อัปเดตล่าสุด\)/);
+  assert.doesNotMatch(source, /กันหักซ้ำ/);
 });

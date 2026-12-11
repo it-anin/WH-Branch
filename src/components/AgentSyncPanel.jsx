@@ -66,7 +66,7 @@ export default function AgentSyncPanel({
         : view.cooldownSec > 0
           ? `🔄 ดึงข้อมูลทั้งหมดจาก SQL (รอ ${view.cooldownSec} วิ)`
           : allHaveData
-            ? '🔄 ดึงข้อมูลทั้งหมดจาก SQL (อัปเดตล่าสุด)'
+            ? '🔄 ดึงข้อมูลทุก Report (ทั้งหมด)'
             : '🔄 ดึงข้อมูลทั้งหมดจาก SQL (R05.106 → R05.105 → R14.102)';
 
   return (
@@ -201,9 +201,6 @@ export default function AgentSyncPanel({
                   ✅ {ds.source === 'agent' ? 'SQL' : 'ไฟล์'}
                   {ds.updatedText ? ` · ${ds.updatedText}` : ''}
                   {` · ${ds.itemCount.toLocaleString()} ${def.unitLabel}`}
-                  {def.key === 'r14102' && ds.settledBoxCount != null && ds.settledBoxCount > 0
-                    ? ` · กันหักซ้ำ ${ds.settledBoxCount} ลัง`
-                    : ''}
                 </span>
               ) : (
                 <span className="chip" style={{ fontSize: 12, color: 'var(--mute)' }}>
