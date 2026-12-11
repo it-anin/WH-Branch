@@ -994,7 +994,7 @@ export function isHistoryExpired(clearedAt, now, retentionDays = HISTORY_RETENTI
 // ลำดับในอาร์เรย์ = ลำดับความสำคัญตอนแสดงผล (ลังหนึ่งใบนับกลุ่มเดียว)
 export const CLEAR_BLOCKER_KINDS = [
   { kind: 'problem', label: 'สาขาแจ้งปัญหา รอคลังแก้ไข/รีเช็ค' },
-  { kind: 'pending', label: 'สาขาสแกนแล้ว รอหัวหน้าอนุมัติเอกสาร' },
+  { kind: 'pending', label: 'สาขาสแกนรับสินค้าแล้ว รอเภสัชอนุมัติ' },
   { kind: 'exported', label: 'อนุมัติเอกสารแล้ว รอสาขารับ' },
   { kind: 'closed', label: 'ปิดลังแล้ว รอคลังอนุมัติเอกสาร' },
   { kind: 'packing', label: 'กำลังแพ็ค (มีของสแกนแล้ว)' },
@@ -1051,9 +1051,9 @@ export function summarizeClearBlockers(boxes, context = {}) {
   return { total: filled.reduce((sum, group) => sum + group.count, 0), groups: filled };
 }
 
-// "สาขาแจ้งปัญหา… 1 · อนุมัติเอกสารแล้ว รอสาขารับ 2" — บรรทัดเดียวสำหรับแถบเตือน
+// "สาขาแจ้งปัญหา… เหลือ 1 ลัง/เอกสาร · อนุมัติเอกสารแล้ว รอสาขารับ เหลือ 2 ลัง/เอกสาร" — บรรทัดเดียวสำหรับแถบเตือน
 export const describeClearBlockers = (summary) =>
-  (summary?.groups || []).map(group => `${group.label} ${group.count}`).join(' · ');
+  (summary?.groups || []).map(group => `${group.label} เหลือ ${group.count} ลัง/เอกสาร`).join(' · ');
 
 // ข้อความ toast ตอนกด Clear ไม่ได้ (toast อยู่แค่ ~2 วินาที → สั้น + ตัวอย่างเลขลังไม่กี่ใบ)
 // รายละเอียดเต็มอยู่ที่แถบเตือนถาวรใต้ปุ่ม Clear ใน BoxList

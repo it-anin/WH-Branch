@@ -570,8 +570,8 @@ export default function BoxList({ boxes, itemsByBox, activeBoxId, setTab, setAct
               </>
             ) : (
               <>
-                <b>🔒 Clear ล็อกอยู่ — ยังมี {clearBlockers.total} ลังที่ยังไม่จบขั้นตอน:</b> {describeClearBlockers(clearBlockers)}
-                <div style={{ marginTop: 2, color: 'var(--mute)' }}>ให้สาขารับให้ครบก่อน · ลังที่ไม่ใช้แล้ว (เช่น ลังทดสอบ) ลบทีละใบด้วยปุ่ม 🗑 ในตารางได้</div>
+                <b>🔒 {describeClearBlockers(clearBlockers)}</b>
+                <div style={{ marginTop: 2, color: 'var(--mute)' }}>ลบลังได้ที่ปุ่ม 🗑 ในตาราง (เฉพาะลังเปล่า)</div>
               </>
             )}
           </div>

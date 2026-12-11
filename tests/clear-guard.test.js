@@ -1,5 +1,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   CLEAR_BLOCKER_KINDS,
@@ -111,8 +114,18 @@ test('summary groups boxes by kind in priority order with ids and a total', () =
   assert.deepEqual(positions, [...positions].sort((a, b) => a - b));
   assert.equal(
     describeClearBlockers(summary),
-    'สาขาแจ้งปัญหา รอคลังแก้ไข/รีเช็ค 1 · อนุมัติเอกสารแล้ว รอสาขารับ 2 · ปิดลังแล้ว รอคลังอนุมัติเอกสาร 1',
+    'สาขาแจ้งปัญหา รอคลังแก้ไข/รีเช็ค เหลือ 1 ลัง/เอกสาร · อนุมัติเอกสารแล้ว รอสาขารับ เหลือ 2 ลัง/เอกสาร · ปิดลังแล้ว รอคลังอนุมัติเอกสาร เหลือ 1 ลัง/เอกสาร',
   );
+});
+
+test('pending blocker summary formats the branch pharmacist approval count clearly', () => {
+  const boxes = Array.from({ length: 34 }, (_, idx) => ({
+    id: `BX-2810-${String(idx + 1).padStart(4, '0')}`,
+    status: 'exported',
+    receivePending: true,
+  }));
+  const summary = summarizeClearBlockers(boxes, loaded);
+  assert.equal(describeClearBlockers(summary), 'สาขาสแกนรับสินค้าแล้ว รอเภสัชอนุมัติ เหลือ 34 ลัง/เอกสาร');
 });
 
 test('blocked toast shows the total and only a few box ids', () => {
@@ -197,4 +210,13 @@ test('blocked toast stays empty when nothing blocks and explains the progress wa
     { itemsByBox: {}, scanProgress: {}, progressLoaded: false },
   );
   assert.match(buildClearBlockedMessage(waiting), /กำลังตรวจสถานะ/);
+});
+
+test('BoxList Clear lock banner displays dynamic status summary with 🔒 and updated empty-box hint', () => {
+  const boxListPath = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../src/screens/BoxList.jsx');
+  const source = fs.readFileSync(boxListPath, 'utf8');
+  assert.match(source, /<b>🔒 \{describeClearBlockers\(clearBlockers\)\}<\/b>/);
+  assert.match(source, /ลบลังได้ที่ปุ่ม 🗑 ในตาราง \(เฉพาะลังเปล่า\)/);
+  assert.doesNotMatch(source, /Clear ล็อกอยู่/);
+  assert.doesNotMatch(source, /ให้สาขารับให้ครบก่อน · ลังที่ไม่ใช้แล้ว/);
 });
