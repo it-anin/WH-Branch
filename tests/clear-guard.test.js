@@ -217,6 +217,8 @@ test('BoxList Clear lock banner displays dynamic status summary with 🔒 and up
   const source = fs.readFileSync(boxListPath, 'utf8');
   assert.match(source, /<b>🔒 \{describeClearBlockers\(clearBlockers\)\}<\/b>/);
   assert.match(source, /ลบลังได้ที่ปุ่ม 🗑 ในตาราง \(เฉพาะลังเปล่า\)/);
+  assert.match(source, /🔥ล้างข้อมูลลังทั้งหมด/);
+  assert.doesNotMatch(source, /🔥 ล้าง Firestore ทั้งหมด/);
   assert.doesNotMatch(source, /Clear ล็อกอยู่/);
   assert.doesNotMatch(source, /ให้สาขารับให้ครบก่อน · ลังที่ไม่ใช้แล้ว/);
 });

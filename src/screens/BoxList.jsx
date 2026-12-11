@@ -552,7 +552,7 @@ export default function BoxList({ boxes, itemsByBox, activeBoxId, setTab, setAct
             onClick={clearFirestore}
             title="ล้างข้อมูล Firestore ทั้งหมด (boxes, catalog, receive)"
           >
-            🔥 ล้าง Firestore ทั้งหมด
+            🔥ล้างข้อมูลลังทั้งหมด
           </button>
         </div>
 
