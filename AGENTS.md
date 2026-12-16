@@ -52,20 +52,20 @@
 
 | ตำแหน่งไฟล์ | หน้าที่ |
 |---|---|
-| `agent/wh-sync-agent.mjs` | ตัวรันหลัก (Daemon + CLI `--print-sql`, `--dry-run`, `--once`, `--force`, `--help`), single-flight queue, named-pipe lock, watchdog 180s, log rotation ทุก 200 บรรทัด (5MB) |
-| `agent/mssql-readonly.mjs` | โหลด `.env` (process.env มาก่อน), สร้าง MSSQL config (`readOnlyIntent: true`) และด่านชั้นที่ 2 `assertReadOnlySql()` |
+| `agent/wh-sync-agent.mjs` | ตัวรันหลัก (Daemon + CLI `--print-sql`, `--dry-run`, `--once`, `--force`, `--help`), single-flight queue, named-pipe lock, watchdog 300s (ขยายอัตโนมัติระหว่างดึง SQL), log rotation ทุก 200 บรรทัด (5MB) |
+| `agent/mssql-readonly.mjs` | โหลด `.env` (process.env มาก่อน), สร้าง MSSQL config (`readOnlyIntent: true`, query timeout 300s / connect 60s / pool acquire 75s + retry ชั่วคราว) และด่านชั้นที่ 2 `assertReadOnlySql()` |
 | `agent/sql-queries.mjs` | คำสั่ง `SELECT` ของ `R05.106`, `R05.105`, `R14.102` ที่ถอดและยืนยันจากไฟล์ `.REP` และ CSV จริง |
 | `agent/transforms.mjs` | normalize ข้อความ/วันที่/เลข 0 นำหน้า, SHA-256 hash แบบเรียงคีย์, chunk splitting, `applyBarcodeMapToCatalog`, `computeCatalogByPacker`, `collectLotSettledBoxIds`, `publicErrorMessage` (ตัด IP/path/≤200 ตัวอักษร) |
 | `agent/firestore-writer.mjs` | เชื่อมต่อ Firestore ด้วย Firebase Client SDK (`firebase ^12.12.1`) ล็อกอิน Email/Password + ตรวจ `FIREBASE_AGENT_UID` + adapter ครอบ `batch`/`runTransaction`/`onSnapshot`, เขียน sharded docs และอัปเดต `config/agentSync` |
 | `agent/run-wh-agent.bat` | Launcher สำหรับ Windows Task Scheduler (`cd /d "%~dp0"`, วนลูปหน่วง 10 วิด้วย `ping -n 11 127.0.0.1 > nul`, **ต้องเป็น CRLF เสมอ**) |
 | `agent/.gitattributes` | ตั้ง `*.bat -text whitespace=cr-at-eol` เพื่อให้ Git เก็บ byte CRLF ดิบและได้ SHA-256 ตรงเมื่อดาวน์โหลดจาก GitHub |
 | `agent/package.json` & `package-lock.json` | dependency แยกของฝั่ง Agent (`firebase`, `mssql`) — **ไม่ถูก Vite bundle ขึ้น Vercel** |
-| `agent/.env.example` | แม่แบบการตั้งค่า (ค่าเริ่มต้น `MSSQL_INSTANCE=SQLSERVER`, `MSSQL_DATABASE=MSMAXX`, `R14_WAREHOUSE_NAME=Warehouse`) |
+| `agent/.env.example` | แม่แบบการตั้งค่า (ค่าเริ่มต้น `MSSQL_INSTANCE=SQLSERVER`, `MSSQL_DATABASE=MSMAXX`, `R14_WAREHOUSE_NAME=Warehouse`, timeout/retry รองรับ 4G) |
 | `agent/วิธีติดตั้ง-agent.md` | คู่มือติดตั้ง, อัปเดตเวอร์ชันด้วย SHA-256 (ไม่ใช้ `git pull`), ตั้ง Task Scheduler และแก้ปัญหา |
 | `agent/tests/agent.test.mjs` | Unit tests, read-only guard tests, mock Firestore tests, SQLite (`node:sqlite`) SQL logic tests |
 | `docs/mssql-readonly-grants.md` | รายชื่อ 10 ตาราง ProMaxx, สคริปต์ `CREATE LOGIN`/`CREATE USER`/`GRANT SELECT` สำหรับ `wh_readonly` และสคริปต์ตรวจด้วย `fn_my_permissions` |
 | `firestore.rules` | กฎ Firestore ล็อกสิทธิ์เขียนสถานะ `config/agentSync` ให้เฉพาะ Agent UID และบังคับ throttle 15s ฝั่งเว็บ |
-| `src/agentSyncHelpers.js` | Helper ฝั่งเว็บ: `shouldSubscribeToAgentSync`, cooldown 15s, ตรวจ Agent ไม่ตอบ 60s, derive สถานะรายชุด |
+| `src/agentSyncHelpers.js` | Helper ฝั่งเว็บ: `shouldSubscribeToAgentSync`, cooldown 15s, ตรวจ Agent ไม่ตอบ 120s, derive สถานะรายชุด |
 | `src/components/AgentSyncPanel.jsx` | UI แผงดึง SQL (ปุ่มรวม 3 ชุด + ปุ่มแยกรายชุด + แบนเนอร์เตือน/error + ส่วนพับ **📂 อัปโหลดไฟล์สำรอง**) |
 | `tests/agent-sync.test.js` | เทส helper ฝั่งเว็บ + Cross-module parity tests เทียบ `agent/transforms.mjs` กับ `src/r14QrHelpers.js`, `src/warehouseHelpers.js` และ `src/units.js` |
 

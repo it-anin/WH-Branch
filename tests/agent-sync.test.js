@@ -9,6 +9,7 @@ import {
   AGENT_UNRESPONSIVE_MS,
   computeCooldownRemainingSec,
   deriveAgentSyncState,
+  formatElapsedDuration,
   shouldSubscribeToAgentSync,
 } from '../src/agentSyncHelpers.js';
 import { parseR14102Rows } from '../src/r14QrHelpers.js';
@@ -33,6 +34,7 @@ test('agentSync listener subscribes only on Desktop warehouse Picklist tab (quot
 
 test('deriveAgentSyncState tracks waiting, running step, unresponsive timeout, cooldown, and errors', () => {
   const baseNow = 1_765_000_000_000;
+  assert.equal(AGENT_UNRESPONSIVE_MS, 120_000);
 
   // 1) Waiting right after sending request
   const waiting = deriveAgentSyncState({
@@ -47,7 +49,18 @@ test('deriveAgentSyncState tracks waiting, running step, unresponsive timeout, c
   assert.equal(waiting.busy, true);
   assert.equal(waiting.cooldownSec, 13);
 
-  // 2) Unresponsive after > 60s without pickup
+  // 1b) Still waiting at 75s (within 120s slow-4G fallback-poll window)
+  const slowWaiting = deriveAgentSyncState({
+    syncDoc: { requestId: 'req-1', target: 'all', status: 'idle', lastHandledRequestId: 'req-0', refreshRequestedAt: baseNow - 75_000 },
+    pendingRequest: { requestId: 'req-1', target: 'all', sentAtMs: baseNow - 75_000 },
+    nowMs: baseNow,
+    metas: {},
+    counts: {},
+  });
+  assert.equal(slowWaiting.waiting, true);
+  assert.equal(slowWaiting.unresponsive, false);
+
+  // 2) Unresponsive after > 120s without pickup
   const unresponsive = deriveAgentSyncState({
     syncDoc: { requestId: 'req-1', target: 'all', status: 'idle', lastHandledRequestId: 'req-0', refreshRequestedAt: baseNow - AGENT_UNRESPONSIVE_MS - 1000 },
     pendingRequest: { requestId: 'req-1', target: 'all', sentAtMs: baseNow - AGENT_UNRESPONSIVE_MS - 1000 },
@@ -59,7 +72,7 @@ test('deriveAgentSyncState tracks waiting, running step, unresponsive timeout, c
   assert.equal(unresponsive.busy, false);
   assert.equal(unresponsive.cooldownSec, 0);
 
-  // 3) Running with active step
+  // 3) Running with active step and elapsed duration
   const running = deriveAgentSyncState({
     syncDoc: {
       requestId: 'req-1',
@@ -67,9 +80,10 @@ test('deriveAgentSyncState tracks waiting, running step, unresponsive timeout, c
       activeTarget: 'all',
       activeStep: 'r14102',
       status: 'running',
-      refreshRequestedAt: baseNow - 5000,
+      startedAt: baseNow - 75_000,
+      refreshRequestedAt: baseNow - 80_000,
     },
-    pendingRequest: { requestId: 'req-1', target: 'all', sentAtMs: baseNow - 5000 },
+    pendingRequest: { requestId: 'req-1', target: 'all', sentAtMs: baseNow - 80_000 },
     nowMs: baseNow,
     metas: { r14102: { source: 'agent', fileDate: '7/12/2026', settledBoxIds: ['BX-1', 'BX-2'] } },
     counts: { r14102: 42 },
@@ -78,6 +92,9 @@ test('deriveAgentSyncState tracks waiting, running step, unresponsive timeout, c
   assert.equal(running.datasets.r14102.isActive, true);
   assert.equal(running.datasets.r14102.settledBoxCount, 2);
   assert.match(running.activeStepLabel, /R14\.102/);
+  assert.equal(running.runningElapsedText, '1 นาที 15 วิ');
+  assert.equal(formatElapsedDuration(45_000), '45 วิ');
+  assert.equal(formatElapsedDuration(120_000), '2 นาที');
 
   // 4) Cooldown math
   assert.equal(computeCooldownRemainingSec(baseNow - 14_500, baseNow, AGENT_SYNC_COOLDOWN_MS), 1);

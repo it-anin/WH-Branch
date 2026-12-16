@@ -5,7 +5,19 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 
-import { assertReadOnlySql, loadAgentConfig, loadMssqlConfig, parseEnvContent } from '../mssql-readonly.mjs';
+import {
+  DEFAULT_CONNECT_TIMEOUT_MS,
+  DEFAULT_QUERY_RETRY_COUNT,
+  DEFAULT_QUERY_RETRY_DELAY_MS,
+  DEFAULT_QUERY_TIMEOUT_MS,
+  DEFAULT_WATCHDOG_MS,
+  assertReadOnlySql,
+  isTransientSqlError,
+  loadAgentConfig,
+  loadMssqlConfig,
+  parseEnvContent,
+  runReadOnlyQuery,
+} from '../mssql-readonly.mjs';
 import { buildAllPrintSql, buildR05105Sql, buildR05106Sql, buildR14102Sql } from '../sql-queries.mjs';
 import {
   applyBarcodeMapToCatalog,
@@ -24,6 +36,7 @@ import {
   syncR14102ToFirestore,
 } from '../firestore-writer.mjs';
 import {
+  computeEffectiveWatchdogMs,
   createSyncRunner,
   parseCliArgs,
   resolveExecutionPlan,
@@ -681,4 +694,147 @@ test('createModularFirestoreAdapter bridges Firebase Client SDK ops to uniform s
   const unsub = ref.onSnapshot(s => { seenStatus = s.data()?.status; });
   assert.equal(seenStatus, 'idle');
   unsub();
+});
+
+test('loadMssqlConfig and loadAgentConfig apply slow-4G timeout defaults and allow .env overrides including zero retries', () => {
+  const baseEnv = {
+    MSSQL_SERVER: '192.168.1.10',
+    MSSQL_INSTANCE: 'SQLSERVER',
+    MSSQL_DATABASE: 'MSMAXX',
+    MSSQL_USER: 'wh_readonly',
+    MSSQL_PASSWORD: 'secret',
+  };
+
+  const defaults = loadAgentConfig({
+    agentDir: '/tmp/nonexistent-wh-agent-dir',
+    baseEnv,
+    requireFirestore: false,
+    requireMssql: true,
+  });
+  assert.equal(defaults.queryTimeoutMs, DEFAULT_QUERY_TIMEOUT_MS);
+  assert.equal(defaults.connectTimeoutMs, DEFAULT_CONNECT_TIMEOUT_MS);
+  assert.equal(defaults.queryRetryCount, DEFAULT_QUERY_RETRY_COUNT);
+  assert.equal(defaults.queryRetryDelayMs, DEFAULT_QUERY_RETRY_DELAY_MS);
+  assert.equal(defaults.watchdogMs, DEFAULT_WATCHDOG_MS);
+  assert.equal(defaults.mssql.connectionTimeout, 60_000);
+  assert.equal(defaults.mssql.requestTimeout, 300_000);
+  assert.equal(defaults.mssql.pool.createTimeoutMillis, 60_000);
+  assert.equal(defaults.mssql.pool.acquireTimeoutMillis, 75_000);
+  assert.equal(defaults.mssql.options.cancelTimeout, 15_000);
+
+  const custom = loadAgentConfig({
+    agentDir: '/tmp/nonexistent-wh-agent-dir',
+    baseEnv: {
+      ...baseEnv,
+      MSSQL_CONNECT_TIMEOUT_MS: '90000',
+      QUERY_TIMEOUT_MS: '420000',
+      QUERY_RETRY_COUNT: '0',
+      QUERY_RETRY_DELAY_MS: '8000',
+      WATCHDOG_MS: '360000',
+    },
+    requireFirestore: false,
+    requireMssql: true,
+  });
+  assert.equal(custom.mssql.connectionTimeout, 90_000);
+  assert.equal(custom.mssql.requestTimeout, 420_000);
+  assert.equal(custom.mssql.pool.createTimeoutMillis, 90_000);
+  assert.equal(custom.mssql.pool.acquireTimeoutMillis, 105_000);
+  assert.equal(custom.queryRetryCount, 0);
+  assert.equal(custom.queryRetryDelayMs, 8_000);
+  assert.equal(custom.watchdogMs, 360_000);
+});
+
+test('runReadOnlyQuery retries transient SQL timeouts/drops, reconnects closed pool, and skips permanent errors', async () => {
+  assert.equal(isTransientSqlError(Object.assign(new Error('Request failed to complete in 60000ms'), { code: 'ETIMEOUT' })), true);
+  assert.equal(isTransientSqlError(Object.assign(new Error('Timeout acquiring a connection'), { name: 'TimeoutError' })), true);
+  assert.equal(isTransientSqlError(Object.assign(new Error('Login failed for user wh_readonly'), { code: 'ELOGIN' })), false);
+  assert.equal(isTransientSqlError(new Error('The SELECT permission was denied on the object ITEMS')), false);
+
+  let attempts = 0;
+  let reconnected = 0;
+  const retriesLogged = [];
+  const fakePool = {
+    connected: true,
+    async connect() {
+      reconnected += 1;
+      this.connected = true;
+    },
+    request() {
+      return {
+        input() {},
+        async query() {
+          attempts += 1;
+          if (attempts === 1) {
+            fakePool.connected = false;
+            throw Object.assign(new Error('Timeout: Request failed to complete in 300000ms'), { code: 'ETIMEOUT' });
+          }
+          return { recordset: [{ ok: 1 }] };
+        },
+      };
+    },
+  };
+
+  const rows = await runReadOnlyQuery(
+    { pool: fakePool, sql: { Int: 'Int', NVarChar: 'NVarChar' } },
+    'SELECT 1 AS ok',
+    {
+      timeoutMs: 300_000,
+      retryCount: 1,
+      retryDelayMs: 10,
+      onRetry: info => retriesLogged.push(info.attempt),
+      sleep: async () => {},
+    },
+  );
+  assert.deepEqual(rows, [{ ok: 1 }]);
+  assert.equal(attempts, 2);
+  assert.equal(reconnected, 1);
+  assert.deepEqual(retriesLogged, [1]);
+
+  // Permanent error (ELOGIN) must NOT retry
+  let loginAttempts = 0;
+  const failingPool = {
+    connected: true,
+    request() {
+      return {
+        input() {},
+        async query() {
+          loginAttempts += 1;
+          throw Object.assign(new Error('Login failed for user wh_readonly'), { code: 'ELOGIN' });
+        },
+      };
+    },
+  };
+  await assert.rejects(
+    () => runReadOnlyQuery(
+      { pool: failingPool, sql: { Int: 'Int', NVarChar: 'NVarChar' } },
+      'SELECT 1 AS ok',
+      { retryCount: 2, retryDelayMs: 10, sleep: async () => {} },
+    ),
+    /Login failed/,
+  );
+  assert.equal(loginAttempts, 1);
+});
+
+test('computeEffectiveWatchdogMs extends threshold while sync is running and publicErrorMessage distinguishes timeout phases', () => {
+  assert.equal(
+    computeEffectiveWatchdogMs({ watchdogMs: 300_000, queryTimeoutMs: 300_000, queryRetryCount: 1, isRunning: false }),
+    300_000,
+  );
+  assert.equal(
+    computeEffectiveWatchdogMs({ watchdogMs: 300_000, queryTimeoutMs: 300_000, queryRetryCount: 1, isRunning: true }),
+    660_000,
+  );
+
+  // SQL query timeout vs SQL connect/pool timeout vs Firestore timeout
+  const queryTimeoutErr = Object.assign(new Error('Timeout: Request failed to complete in 300000ms'), { code: 'ETIMEOUT' });
+  assert.match(publicErrorMessage(queryTimeoutErr, { phase: 'sql' }), /ดึงข้อมูลจาก SQL Server เกินเวลาที่กำหนด/);
+
+  const connectTimeoutErr = Object.assign(new Error('Failed to connect to 192.168.1.10:1433 in 60000ms'), { code: 'ETIMEOUT' });
+  assert.match(publicErrorMessage(connectTimeoutErr, { phase: 'sql' }), /เชื่อมต่อ SQL Server เกินเวลาที่กำหนด/);
+
+  const poolTimeoutErr = Object.assign(new Error('Timeout acquiring a connection'), { name: 'TimeoutError' });
+  assert.match(publicErrorMessage(poolTimeoutErr, { phase: 'sql' }), /เชื่อมต่อ SQL Server เกินเวลาที่กำหนด/);
+
+  const fsTimeoutErr = Object.assign(new Error('DEADLINE_EXCEEDED: request timeout'), { code: 'deadline-exceeded' });
+  assert.match(publicErrorMessage(fsTimeoutErr, { phase: 'firestore' }), /Firestore เกินเวลาที่กำหนด/);
 });

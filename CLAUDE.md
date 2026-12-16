@@ -220,7 +220,7 @@ src/
 ├── firebase.js                  # Firebase config + db export
 ├── branches.js                  # BRANCHES + WAREHOUSE + PROFILES + resolveProfile/getBranch (shared: AndroidApp, BranchReceive, Login)
 ├── units.js                     # lookupFactor, buildBarcodeIndex (ตัวคูณหน่วยฐาน/บาร์โค้ด — ใช้ฝั่งรับสินค้า)
-├── agentSyncHelpers.js          # Helper ของ SQL Sync Agent: shouldSubscribeToAgentSync (quota gate), cooldown 15s, timeout 60s
+├── agentSyncHelpers.js          # Helper ของ SQL Sync Agent: shouldSubscribeToAgentSync (quota gate), cooldown 15s, timeout 120s
 ├── data.js                      # generatePOS, matchBarcode
 ├── sound.js                     # playScanSuccess() — เสียง "Success Chime" สังเคราะห์สดด้วย Web Audio API (ไม่ใช้ไฟล์เสียง)
 ├── main.jsx                     # React entry
@@ -710,11 +710,11 @@ factor + ที่มา · **ลังที่แต่ละคนแพ็�
 > รายละเอียดเชิงลึกทั้งหมด (แผนผังไฟล์, กฎ SQL, Parity, Pitfalls และคำสั่งทดสอบ) อยู่ใน **`AGENTS.md`** · คู่มือติดตั้งเครื่อง Windows อยู่ใน `agent/วิธีติดตั้ง-agent.md` · สิทธิ์ SQL 10 ตารางอยู่ใน `docs/mssql-readonly-grants.md`
 
 - **ขอบเขต:** ดึง 3 รายงานจาก ProMaxx MSSQL (Instance `SQLSERVER`, DB `MSMAXX`) ขึ้น Firestore โดยตรง: **R05.106** (`barcodeMap`/`factorMap`/`nameMap*` + transaction merge เข้า `config/catalog` โดยไม่เปลี่ยน `catalogSig`), **R05.105** (`LEVELNO = 4`, อ่าน `FMLPRICE` → `costMap`) และ **R14.102** (กรอง `WAREHOUSE.NAME = 'Warehouse'` ด้วยคู่คีย์ `(SYSBRANCHID, SYSWAREHOUSEID)` + จด `settledBoxIds` สดจาก `boxes/` → `lotMap*` + `qrProducts*`) · **Picklist ปกติ/เบิกด่วน ยังอัปโหลดไฟล์เดิม**
-- **รูปแบบการทำงาน:** 1 Agent รวม (`agent/wh-sync-agent.mjs`) รันแบบ **On-demand เท่านั้น** (0 SQL query เมื่อไม่มีคนกด) บนเครื่อง Windows ใน LAN (`C:\Users\AninMainPC\Automation\anin-wh-agent\`) ผ่าน Task Scheduler (`run-wh-agent.bat` แบบ CRLF + `ping -n 11` loop, ห้ามติ๊กหยุดหลัง 3 วัน) · มี single-flight queue, named-pipe lock (`\\.\pipe\wh-branch-sync-agent`), watchdog 180s และ log rotation ทุก 200 บรรทัด
+- **รูปแบบการทำงาน:** 1 Agent รวม (`agent/wh-sync-agent.mjs`) รันแบบ **On-demand เท่านั้น** (0 SQL query เมื่อไม่มีคนกด) บนเครื่อง Windows ใน LAN (`C:\Users\AninMainPC\Automation\anin-wh-agent\`) ผ่าน Task Scheduler (`run-wh-agent.bat` แบบ CRLF + `ping -n 11` loop, ห้ามติ๊กหยุดหลัง 3 วัน) · มี single-flight queue, named-pipe lock (`\\.\pipe\wh-branch-sync-agent`), SQL query timeout 300s / connect 60s + retry ชั่วคราว, watchdog 300s (ขยายระหว่างรัน SQL) และ log rotation ทุก 200 บรรทัด
 - **การยืนยันตัวตน & สิทธิ์:**
   - **MSSQL:** บัญชีอ่านอย่างเดียวแยกเฉพาะชื่อ `wh_readonly` (`GRANT SELECT` เฉพาะ 10 ตาราง + ด่านชั้นที่ 2 `assertReadOnlySql()` บังคับขึ้นต้นด้วย `SELECT`)
   - **Firebase:** ใช้บัญชี Firebase Authentication (Email/Password) เฉพาะของ Agent (UID `jn9ljbvVjXT81T2LX4DPGGnRf5m2`) แทน Service Account JSON เพราะองค์กรเปิด GCP Org Policy `iam.disableServiceAccountKeyCreation` · ล็อกสิทธิ์เขียนสถานะใน `firestore.rules` ให้เฉพาะ UID นี้
-- **UI & Fallback:** หน้าแท็บ **รายการเบิกสินค้า** ใช้ `AgentSyncPanel.jsx` (ปุ่มดึงรวม 3 ชุด + ปุ่มดึงแยกรายชุด, ปลดล็อกให้ดึงก่อนหรือหลังอัป Picklist ได้, บังคับ cooldown 15 วินาทีทั้งฝั่ง UI + Rules + Agent, เตือนเมื่อ Agent ไม่ตอบใน 60 วิ) และเก็บ `ImportBarcodeMap`/`ImportCostMap`/`ImportLotMap` ไว้ในส่วนพับ **📂 อัปโหลดไฟล์สำรอง**
+- **UI & Fallback:** หน้าแท็บ **รายการเบิกสินค้า** ใช้ `AgentSyncPanel.jsx` (ปุ่มดึงรวม 3 ชุด + ปุ่มดึงแยกรายชุด, ปลดล็อกให้ดึงก่อนหรือหลังอัป Picklist ได้, บังคับ cooldown 15 วินาทีทั้งฝั่ง UI + Rules + Agent, เตือนเมื่อ Agent ไม่ตอบใน 120 วิ) และเก็บ `ImportBarcodeMap`/`ImportCostMap`/`ImportLotMap` ไว้ในส่วนพับ **📂 อัปโหลดไฟล์สำรอง**
 - **โควตา Firestore:** ฝั่งเว็บ subscribe `config/agentSync` เฉพาะ Desktop `warehouse` แท็บ `list` (`shouldSubscribeToAgentSync`) · ฝั่ง Agent ไม่มี heartbeat write (0 idle writes/วัน, fallback poll 60 วิ) และเทียบ `_meta.sourceHash` บนเอกสารปลายทางจริงเพื่อข้ามการเขียน sharded docs เมื่อข้อมูลไม่เปลี่ยน
 - **อัปเดตเวอร์ชันบนเครื่องหน้างาน:** **ไม่ใช้ `git pull`** — หยุด Task → ดาวน์โหลดไฟล์ที่เปลี่ยนมาวางทับ (ห้ามทับ `.env`) → ตรวจ SHA-256 → `npm ci --omit=dev` (เมื่อ `package*.json` เปลี่ยน) → `--dry-run` → เปิด Task
 

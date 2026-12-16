@@ -1,6 +1,6 @@
 export const AGENT_SYNC_TARGETS = Object.freeze(['all', 'r05106', 'r05105', 'r14102']);
 export const AGENT_SYNC_COOLDOWN_MS = 15_000;
-export const AGENT_UNRESPONSIVE_MS = 60_000;
+export const AGENT_UNRESPONSIVE_MS = 120_000;
 
 export const AGENT_STEP_LABELS = Object.freeze({
   r05106: 'กำลังดึง R05.106 (Barcode / หน่วย / ชื่อสินค้า)…',
@@ -50,6 +50,14 @@ export function formatSyncDateTime(ms) {
   return `${datePart} ${timePart}`;
 }
 
+export function formatElapsedDuration(elapsedMs) {
+  const totalSec = Math.floor(Math.max(0, Number(elapsedMs) || 0) / 1000);
+  if (totalSec < 60) return `${totalSec} วิ`;
+  const mins = Math.floor(totalSec / 60);
+  const secs = totalSec % 60;
+  return secs > 0 ? `${mins} นาที ${secs} วิ` : `${mins} นาที`;
+}
+
 export function deriveAgentSyncState({
   syncDoc = null,
   pendingRequest = null,
@@ -88,6 +96,13 @@ export function deriveAgentSyncState({
 
   const activeStep = running ? (syncDoc?.activeStep || null) : null;
   const activeStepLabel = activeStep ? (AGENT_STEP_LABELS[activeStep] || `กำลังดึง ${activeStep}…`) : null;
+  const runningStartedMs = running
+    ? (timestampToMs(syncDoc?.startedAt) || localSentAtMs || docRequestedAtMs)
+    : 0;
+  const runningElapsedMs = running && runningStartedMs > 0 ? Math.max(0, nowMs - runningStartedMs) : 0;
+  const runningElapsedText = running && runningElapsedMs >= 5_000
+    ? formatElapsedDuration(runningElapsedMs)
+    : null;
 
   const buildDatasetView = (key, meta, itemCount) => {
     const ds = syncDoc?.datasets?.[key] || null;
@@ -126,6 +141,7 @@ export function deriveAgentSyncState({
     activeTarget: running ? (syncDoc?.activeTarget || 'all') : (pendingRequest?.target || syncDoc?.target || null),
     activeStep,
     activeStepLabel,
+    runningElapsedText,
     lastError: docStatus === 'error' ? (syncDoc?.lastError || 'เกิดข้อผิดพลาดระหว่างซิงค์ข้อมูล') : null,
     lastErrorAtText: docStatus === 'error' ? formatSyncDateTime(timestampToMs(syncDoc?.lastErrorAt)) : null,
     lastCheckedText: formatSyncDateTime(timestampToMs(syncDoc?.lastCheckedAt)),

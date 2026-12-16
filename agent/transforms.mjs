@@ -553,14 +553,30 @@ export function splitIntoChunks(entries, budget, maxChunks, code) {
 
 // ข้อความ error สาธารณะที่ส่งขึ้น Firestore (config/agentSync) — สั้น ≤ 200 ตัวอักษร
 // ตัดรายละเอียดเครื่อง/IP/รหัสผ่านออก (ตามกฎความปลอดภัยข้อ 5 ใน agent-architecture.md)
-export function publicErrorMessage(err) {
+export function publicErrorMessage(err, { phase = null } = {}) {
   const raw = String(err?.message || err?.code || 'เกิดข้อผิดพลาดไม่ทราบสาเหตุ');
   const code = String(err?.code || '').toUpperCase();
 
+  if (code === 'AUTH/NETWORK-REQUEST-FAILED') {
+    return 'เชื่อมต่อ Firebase ไม่ได้ (สัญญาณเน็ตขัดข้อง) กรุณาลองใหม่';
+  }
+  if (
+    code === 'DEADLINE-EXCEEDED'
+    || code === 'UNAVAILABLE'
+    || (phase === 'firestore' && (code === 'ETIMEOUT' || /timeout|timed out|deadline|network|unavailable/i.test(raw)))
+  ) {
+    return 'ส่งข้อมูลขึ้น Firestore เกินเวลาที่กำหนด (สัญญาณเน็ตช้า) กรุณาลองใหม่';
+  }
   if (code === 'ELOGIN' || /login failed/i.test(raw)) {
     return 'เข้าสู่ระบบ SQL Server ไม่สำเร็จ (ตรวจสอบบัญชี read-only ใน .env)';
   }
-  if (code === 'ETIMEOUT' || /timeout/i.test(raw)) {
+  if (
+    code === 'EINSTLOOKUP'
+    || /failed to connect.*(?:timeout|in \d+\s*ms)|timeout acquiring|operation timed out/i.test(raw)
+  ) {
+    return 'เชื่อมต่อ SQL Server เกินเวลาที่กำหนด (ตรวจสาย LAN/สัญญาณเน็ต) กรุณาลองใหม่';
+  }
+  if (code === 'ETIMEOUT' || /timeout|timed out/i.test(raw)) {
     return 'ดึงข้อมูลจาก SQL Server เกินเวลาที่กำหนด กรุณาลองใหม่';
   }
   if (code === 'ESOCKET' || code === 'ECONNREFUSED' || code === 'ENOTFOUND' || /failed to connect/i.test(raw)) {

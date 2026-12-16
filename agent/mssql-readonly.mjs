@@ -64,9 +64,21 @@ function parseBool(value, defaultValue) {
   return defaultValue;
 }
 
+export const DEFAULT_CONNECT_TIMEOUT_MS = 60_000;
+export const DEFAULT_QUERY_TIMEOUT_MS = 300_000;
+export const DEFAULT_CANCEL_TIMEOUT_MS = 15_000;
+export const DEFAULT_QUERY_RETRY_COUNT = 1;
+export const DEFAULT_QUERY_RETRY_DELAY_MS = 5_000;
+export const DEFAULT_WATCHDOG_MS = 300_000;
+
 function parsePositiveInt(value, defaultValue) {
   const n = Number.parseInt(String(value ?? '').trim(), 10);
   return Number.isInteger(n) && n > 0 ? n : defaultValue;
+}
+
+function parseNonNegativeInt(value, defaultValue) {
+  const n = Number.parseInt(String(value ?? '').trim(), 10);
+  return Number.isInteger(n) && n >= 0 ? n : defaultValue;
 }
 
 export function loadMssqlConfig(env) {
@@ -84,12 +96,19 @@ export function loadMssqlConfig(env) {
     throw new Error(`MSSQL_PORT ไม่ถูกต้อง: ${portRaw}`);
   }
 
-  const queryTimeoutMs = parsePositiveInt(env.QUERY_TIMEOUT_MS, 60_000);
+  const connectTimeoutMs = parsePositiveInt(env.MSSQL_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS);
+  const queryTimeoutMs = parsePositiveInt(env.QUERY_TIMEOUT_MS, DEFAULT_QUERY_TIMEOUT_MS);
+  const poolCreateTimeoutMs = Math.max(connectTimeoutMs, 30_000);
+  const poolAcquireTimeoutMs = parsePositiveInt(
+    env.MSSQL_POOL_ACQUIRE_TIMEOUT_MS,
+    Math.max(connectTimeoutMs + 15_000, 30_000),
+  );
   const options = {
     encrypt: parseBool(env.MSSQL_ENCRYPT, false),
     trustServerCertificate: parseBool(env.MSSQL_TRUST_SERVER_CERT, true),
     enableArithAbort: true,
     readOnlyIntent: true,
+    cancelTimeout: DEFAULT_CANCEL_TIMEOUT_MS,
   };
   if (instance && !port) {
     options.instanceName = instance;
@@ -101,12 +120,14 @@ export function loadMssqlConfig(env) {
     database: String(env.MSSQL_DATABASE).trim(),
     user: String(env.MSSQL_USER).trim(),
     password: String(env.MSSQL_PASSWORD),
-    connectionTimeout: 15_000,
+    connectionTimeout: connectTimeoutMs,
     requestTimeout: queryTimeoutMs,
     pool: {
       max: 2,
       min: 0,
       idleTimeoutMillis: 30_000,
+      acquireTimeoutMillis: poolAcquireTimeoutMs,
+      createTimeoutMillis: poolCreateTimeoutMs,
     },
     options,
   };
@@ -165,35 +186,103 @@ export function loadAgentConfig({ agentDir, baseEnv = process.env, requireFirest
       sysBranchId: r14SysBranchId,
     },
     requestPollMs: parsePositiveInt(env.REQUEST_POLL_MS, 60_000),
-    queryTimeoutMs: parsePositiveInt(env.QUERY_TIMEOUT_MS, 60_000),
+    connectTimeoutMs: parsePositiveInt(env.MSSQL_CONNECT_TIMEOUT_MS, DEFAULT_CONNECT_TIMEOUT_MS),
+    queryTimeoutMs: parsePositiveInt(env.QUERY_TIMEOUT_MS, DEFAULT_QUERY_TIMEOUT_MS),
+    queryRetryCount: parseNonNegativeInt(env.QUERY_RETRY_COUNT, DEFAULT_QUERY_RETRY_COUNT),
+    queryRetryDelayMs: parsePositiveInt(env.QUERY_RETRY_DELAY_MS, DEFAULT_QUERY_RETRY_DELAY_MS),
     syncCooldownMs: parsePositiveInt(env.SYNC_COOLDOWN_MS, 15_000),
-    watchdogMs: parsePositiveInt(env.WATCHDOG_MS, 180_000),
+    watchdogMs: parsePositiveInt(env.WATCHDOG_MS, DEFAULT_WATCHDOG_MS),
     logMaxBytes: parsePositiveInt(env.LOG_MAX_BYTES, 5 * 1024 * 1024),
     logFile: path.join(dir, 'wh-sync-agent.log'),
   };
 }
 
-export async function createReadOnlyPool(mssqlConfig) {
+export function isTransientSqlError(err) {
+  if (!err) return false;
+  const code = String(err?.code || '').toUpperCase();
+  const name = String(err?.name || '');
+  const msg = String(err?.message || '');
+
+  // ห้าม retry error ถาวร (บัญชี/รหัสผ่านผิด, ไม่มีสิทธิ์ SELECT, หรือไม่ผ่าน read-only guard)
+  if (
+    code === 'ELOGIN'
+    || /login failed|permission was denied|select permission|ส่งได้เฉพาะคำสั่ง|ห้ามมีเครื่องหมาย|ห้ามเขียนหรือแก้ไข/i.test(msg)
+  ) {
+    return false;
+  }
+
+  if (
+    ['ETIMEOUT', 'ESOCKET', 'ECONNRESET', 'ECONNCLOSED', 'ETIMEDOUT', 'ENETUNREACH', 'EHOSTUNREACH', 'EPIPE'].includes(code)
+    || name === 'TimeoutError'
+  ) {
+    return true;
+  }
+
+  return /timeout|timed out|socket hang up|connection is closed|connection lost|failed to connect|econnreset|aborted/i.test(msg);
+}
+
+const defaultSleep = (ms) => new Promise(resolve => setTimeout(resolve, ms));
+
+export async function createReadOnlyPool(mssqlConfig, { onError } = {}) {
   const mssqlModule = await import('mssql');
   const sql = mssqlModule.default || mssqlModule;
   const pool = new sql.ConnectionPool(mssqlConfig);
+  // ติด listener error กัน Node ล้มจาก background socket drop ระหว่างใช้เน็ต 4G
+  pool.on('error', (err) => {
+    if (typeof onError === 'function') onError(err);
+  });
   await pool.connect();
   return { pool, sql };
 }
 
-export async function runReadOnlyQuery({ pool, sql }, queryText, { params = {}, timeoutMs } = {}) {
+export async function runReadOnlyQuery(
+  { pool, sql },
+  queryText,
+  {
+    params = {},
+    timeoutMs,
+    retryCount = 0,
+    retryDelayMs = DEFAULT_QUERY_RETRY_DELAY_MS,
+    onRetry = null,
+    sleep = defaultSleep,
+  } = {},
+) {
   assertReadOnlySql(queryText);
-  const request = pool.request();
-  if (timeoutMs) request.timeout = timeoutMs;
-  for (const [name, spec] of Object.entries(params)) {
-    if (spec && typeof spec === 'object' && 'type' in spec && 'value' in spec) {
-      request.input(name, spec.type, spec.value);
-    } else if (typeof spec === 'number' && Number.isInteger(spec)) {
-      request.input(name, sql.Int, spec);
-    } else {
-      request.input(name, sql.NVarChar, String(spec ?? ''));
+  const safeRetryCount = Number.isInteger(retryCount) && retryCount > 0 ? retryCount : 0;
+
+  for (let attempt = 0; attempt <= safeRetryCount; attempt += 1) {
+    try {
+      if (attempt > 0 && pool?.connected === false && typeof pool.connect === 'function') {
+        await pool.connect();
+      }
+      const request = pool.request();
+      if (timeoutMs) request.timeout = timeoutMs;
+      for (const [name, spec] of Object.entries(params)) {
+        if (spec && typeof spec === 'object' && 'type' in spec && 'value' in spec) {
+          request.input(name, spec.type, spec.value);
+        } else if (typeof spec === 'number' && Number.isInteger(spec)) {
+          request.input(name, sql.Int, spec);
+        } else {
+          request.input(name, sql.NVarChar, String(spec ?? ''));
+        }
+      }
+      const result = await request.query(queryText);
+      return result?.recordset || [];
+    } catch (err) {
+      if (attempt < safeRetryCount && isTransientSqlError(err)) {
+        if (typeof onRetry === 'function') {
+          onRetry({
+            attempt: attempt + 1,
+            maxRetries: safeRetryCount,
+            delayMs: retryDelayMs,
+            error: err,
+          });
+        }
+        if (retryDelayMs > 0) await sleep(retryDelayMs);
+        continue;
+      }
+      throw err;
     }
   }
-  const result = await request.query(queryText);
-  return result?.recordset || [];
+  return [];
 }

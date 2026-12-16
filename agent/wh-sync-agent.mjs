@@ -3,6 +3,9 @@ import net from 'node:net';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  DEFAULT_QUERY_RETRY_COUNT,
+  DEFAULT_QUERY_RETRY_DELAY_MS,
+  DEFAULT_QUERY_TIMEOUT_MS,
   createReadOnlyPool,
   loadAgentConfig,
   runReadOnlyQuery,
@@ -214,6 +217,18 @@ export function resolveExecutionPlan(target, { hasExistingFactorMap = false } = 
   return ['r05106', 'r05105', 'r14102'];
 }
 
+export function computeEffectiveWatchdogMs({
+  watchdogMs,
+  queryTimeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+  queryRetryCount = DEFAULT_QUERY_RETRY_COUNT,
+  isRunning = false,
+} = {}) {
+  const base = Number.isFinite(watchdogMs) && watchdogMs > 0 ? watchdogMs : 300_000;
+  if (!isRunning) return base;
+  const attempts = Math.max(1, (Number.isInteger(queryRetryCount) && queryRetryCount > 0 ? queryRetryCount : 0) + 1);
+  return Math.max(base, queryTimeoutMs * attempts + 60_000);
+}
+
 export async function executeSyncTarget({
   target = 'all',
   requestId = null,
@@ -223,7 +238,9 @@ export async function executeSyncTarget({
   db = null,
   FieldValue = null,
   r14Config = { warehouseName: 'Warehouse', sysBranchId: null },
-  queryTimeoutMs = 60_000,
+  queryTimeoutMs = DEFAULT_QUERY_TIMEOUT_MS,
+  queryRetryCount = DEFAULT_QUERY_RETRY_COUNT,
+  queryRetryDelayMs = DEFAULT_QUERY_RETRY_DELAY_MS,
   log = () => {},
 }) {
   let factorMap = {};
@@ -243,18 +260,37 @@ export async function executeSyncTarget({
   }
 
   let currentStep = null;
+  let currentPhase = 'firestore';
   let anyChanged = false;
   const results = {};
+
+  const runTimedQuery = async (stepLabel, queryObj) => {
+    currentPhase = 'sql';
+    const startedAt = Date.now();
+    const rows = await runReadOnlyQuery(mssqlConn, queryObj.sql, {
+      params: queryObj.params,
+      timeoutMs: queryTimeoutMs,
+      retryCount: queryRetryCount,
+      retryDelayMs: queryRetryDelayMs,
+      onRetry: ({ attempt, maxRetries, delayMs, error }) => {
+        log('WARN', `${stepLabel}: ดึง SQL สะดุด (${error?.code || error?.message || error}) — ลองใหม่ครั้งที่ ${attempt}/${maxRetries} ใน ${Math.round(delayMs / 1000)} วินาที`);
+      },
+    });
+    const elapsedSec = ((Date.now() - startedAt) / 1000).toFixed(1);
+    log('INFO', `${stepLabel}: อ่านจาก SQL เสร็จใน ${elapsedSec} วินาที (${rows.length} แถว)`);
+    return rows;
+  };
 
   try {
     for (const step of steps) {
       currentStep = step;
+      currentPhase = 'firestore';
       if (!dryRun && db) await markSyncStep(db, { step });
 
       if (step === 'r05106') {
         log('INFO', 'กำลังดึงข้อมูล R05.106 (Barcode/Factor/Name) จาก MSSQL...');
         const q = buildR05106Sql();
-        const rows = await runReadOnlyQuery(mssqlConn, q.sql, { params: q.params, timeoutMs: queryTimeoutMs });
+        const rows = await runTimedQuery('R05.106', q);
         const transformed = transformR05106Rows(rows);
         factorMap = transformed.factorMap;
 
@@ -262,6 +298,7 @@ export async function executeSyncTarget({
           log('INFO', `[DRY-RUN] R05.106: ${transformed.stats.rowCount} แถว · ${transformed.stats.barcodeKeyCount} barcode keys · ${transformed.stats.factorKeyCount} factors · ${transformed.stats.skuCount} SKUs · hash=${transformed.hash.slice(0, 12)}`);
           results.r05106 = transformed.stats;
         } else {
+          currentPhase = 'firestore';
           const res = await syncR05106ToFirestore(db, transformed, { force });
           await recordDatasetSyncResult(db, FieldValue, 'r05106', res);
           anyChanged = anyChanged || !res.unchanged;
@@ -273,13 +310,14 @@ export async function executeSyncTarget({
       } else if (step === 'r05105') {
         log('INFO', 'กำลังดึงข้อมูล R05.105 (Cost LEVELNO=4) จาก MSSQL...');
         const q = buildR05105Sql();
-        const rows = await runReadOnlyQuery(mssqlConn, q.sql, { params: q.params, timeoutMs: queryTimeoutMs });
+        const rows = await runTimedQuery('R05.105', q);
         const transformed = transformR05105Rows(rows);
 
         if (dryRun) {
           log('INFO', `[DRY-RUN] R05.105: ${transformed.stats.rowCount} แถว · ${transformed.stats.costKeyCount} cost keys · hash=${transformed.hash.slice(0, 12)}`);
           results.r05105 = transformed.stats;
         } else {
+          currentPhase = 'firestore';
           const res = await syncR05105ToFirestore(db, transformed, { force });
           await recordDatasetSyncResult(db, FieldValue, 'r05105', res);
           anyChanged = anyChanged || !res.unchanged;
@@ -295,7 +333,7 @@ export async function executeSyncTarget({
           sysBranchId: r14Config.sysBranchId,
           literalForPrint: false,
         });
-        const rows = await runReadOnlyQuery(mssqlConn, q.sql, { params: q.params, timeoutMs: queryTimeoutMs });
+        const rows = await runTimedQuery('R14.102', q);
         const transformed = transformR14102Rows(rows, factorMap, {
           warehouseName: r14Config.warehouseName,
         });
@@ -304,6 +342,7 @@ export async function executeSyncTarget({
           log('INFO', `[DRY-RUN] R14.102: ${transformed.counts.inputRowCount} แถว (คลัง ${r14Config.warehouseName}: ${transformed.counts.warehouseRowCount}) · LOT ${transformed.counts.lotSkuCount} SKU (${transformed.counts.lotCount} LOT) · QR ${transformed.counts.qrSkuCount} SKU · warnings=${transformed.counts.warningCount} · hash=${transformed.hash.slice(0, 12)}`);
           results.r14102 = transformed.counts;
         } else {
+          currentPhase = 'firestore';
           const res = await syncR14102ToFirestore(db, transformed, { force });
           await recordDatasetSyncResult(db, FieldValue, 'r14102', res);
           anyChanged = anyChanged || !res.unchanged;
@@ -315,14 +354,15 @@ export async function executeSyncTarget({
       }
     }
 
+    currentPhase = 'firestore';
     if (!dryRun && db && FieldValue) {
       await markSyncFinished(db, FieldValue, { requestId, target, anyChanged });
     }
     return { ok: true, anyChanged, steps, results };
   } catch (err) {
-    log('ERROR', `ซิงค์ล้มเหลวที่ขั้น ${currentStep || target}: ${err?.stack || err?.message || err}`);
+    log('ERROR', `ซิงค์ล้มเหลวที่ขั้น ${currentStep || target} (${currentPhase}): ${err?.stack || err?.message || err}`);
     if (!dryRun && db && FieldValue) {
-      const publicMsg = publicErrorMessage(err);
+      const publicMsg = publicErrorMessage(err, { phase: currentPhase });
       await reportSyncError(db, FieldValue, {
         requestId,
         dataset: currentStep,
@@ -363,12 +403,18 @@ export function shouldHandleSyncRequest(docData, { lastSeenRequestId, lastHandle
   };
 }
 
+function formatTimeoutSummary(config) {
+  return `query=${Math.round(config.queryTimeoutMs / 1000)}s, connect=${Math.round(config.connectTimeoutMs / 1000)}s, retry=${config.queryRetryCount} (พัก ${Math.round(config.queryRetryDelayMs / 1000)}s), watchdog=${Math.round(config.watchdogMs / 1000)}s`;
+}
+
 async function runDaemon(config, log) {
   const lock = await acquireSingleInstanceLock();
-  log('INFO', 'ล็อกอินสแตนซ์สำเร็จ เริ่มเชื่อมต่อ ProMaxx MSSQL และ Firebase Firestore...');
+  log('INFO', `ล็อกอินสแตนซ์สำเร็จ เริ่มเชื่อมต่อ ProMaxx MSSQL และ Firebase Firestore... (${formatTimeoutSummary(config)})`);
 
   const [mssqlConn, fb] = await Promise.all([
-    createReadOnlyPool(config.mssql),
+    createReadOnlyPool(config.mssql, {
+      onError: (err) => log('WARN', `MSSQL pool error: ${err?.code || err?.message || err}`),
+    }),
     initFirebaseClient(config.firebase),
   ]);
   const { db, FieldValue } = fb;
@@ -405,6 +451,8 @@ async function runDaemon(config, log) {
         FieldValue,
         r14Config: config.r14,
         queryTimeoutMs: config.queryTimeoutMs,
+        queryRetryCount: config.queryRetryCount,
+        queryRetryDelayMs: config.queryRetryDelayMs,
         log,
       });
       if (job.requestId) lastHandledRequestId = job.requestId;
@@ -467,10 +515,17 @@ async function runDaemon(config, log) {
   }, config.requestPollMs);
 
   // 3) Watchdog: ถ้าเชื่อมต่อ Firestore ไม่ได้นานเกิน WATCHDOG_MS ให้ออกเพื่อให้ launcher .bat เปิดใหม่
+  // ระหว่างกำลังรันซิงค์ SQL ช้า (เช่น เน็ต 4G) จะขยายเพดาน watchdog อัตโนมัติไม่ให้ตัดกลางทาง
   const watchdogTimer = setInterval(async () => {
     if (shuttingDown) return;
     const staleMs = Date.now() - lastHealthyAt;
-    if (staleMs > config.watchdogMs) {
+    const limitMs = computeEffectiveWatchdogMs({
+      watchdogMs: config.watchdogMs,
+      queryTimeoutMs: config.queryTimeoutMs,
+      queryRetryCount: config.queryRetryCount,
+      isRunning: runner.isRunning(),
+    });
+    if (staleMs > limitMs) {
       log('ERROR', `Watchdog: ไม่ได้รับการตอบสนองจาก Firestore นาน ${Math.round(staleMs / 1000)} วินาที — ปิดตัวเองเพื่อให้ launcher เปิดใหม่`);
       await shutdown(1);
     }
@@ -528,7 +583,10 @@ export async function main(argv = process.argv.slice(2)) {
   const log = createLogger(config.logFile, { maxBytes: config.logMaxBytes });
 
   if (flags.dryRun || flags.once) {
-    const mssqlConn = await createReadOnlyPool(config.mssql);
+    log('INFO', `เริ่มรันโหมด ${flags.dryRun ? '--dry-run' : '--once'} (${formatTimeoutSummary(config)})`);
+    const mssqlConn = await createReadOnlyPool(config.mssql, {
+      onError: (err) => log('WARN', `MSSQL pool error: ${err?.code || err?.message || err}`),
+    });
     let fb = null;
     try {
       if (flags.once) {
@@ -545,6 +603,8 @@ export async function main(argv = process.argv.slice(2)) {
         FieldValue: fb?.FieldValue || null,
         r14Config: config.r14,
         queryTimeoutMs: config.queryTimeoutMs,
+        queryRetryCount: config.queryRetryCount,
+        queryRetryDelayMs: config.queryRetryDelayMs,
         log,
       });
     } finally {

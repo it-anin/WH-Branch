@@ -97,6 +97,7 @@ export default function AgentSyncPanel({
         {!disabled && view.running && (
           <span className="chip info" style={{ fontSize: 13 }}>
             ⚙ {view.activeStepLabel || 'กำลังดึงข้อมูลจาก SQL…'}
+            {view.runningElapsedText ? ` (${view.runningElapsedText})` : ''}
           </span>
         )}
         {!disabled && view.waiting && (
@@ -122,7 +123,7 @@ export default function AgentSyncPanel({
         </button>
       </div>
 
-      {/* แบนเนอร์เตือนกรณี Agent ไม่ตอบสนองเกิน 60 วินาที */}
+      {/* แบนเนอร์เตือนกรณี Agent ไม่ตอบสนองเกิน 120 วินาที */}
       {view.unresponsive && (
         <div style={{
           padding: '8px 12px',
