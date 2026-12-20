@@ -1,6 +1,7 @@
 import { useRef, useEffect, useState } from 'react';
 import { effectivePicklistRunKey, picklistRunKeysOf } from '../units.js';
 import {
+  ALL_CHIBI_DESK_SRCS,
   ALL_CHIBI_PACK_SRCS,
   ALL_CHIBI_SHEET_SRCS,
   ALL_CHIBI_SLEEP_SRCS,
@@ -10,9 +11,11 @@ import {
   DEFAULT_PACK_SRC,
   DEFAULT_SHEET_SRC,
   DEFAULT_SLEEP_SRC,
+  DESK_EMPTY_SRC,
   PACK_ANIM_DURATION_MS,
   advanceSimulationState,
   computeChibiSpriteRect,
+  computeMainAisleHomeSlots,
   computeOutsideZoneSlotOffset,
   computeRapidPackResetT,
   computeWalkSpeed,
@@ -22,10 +25,12 @@ import {
   hasNewLiveScan,
   inspectSpriteSheetGrid,
   isFootstepContactBeat,
+  isPackerAtDesk,
   isPackerComplete,
   isPackerSleeping,
   resolveDashboardBranchBanner,
   resolveNamePillLayout,
+  selectDeskTypingFrame,
   selectPackFrameIndex,
   selectSpriteFrameCoord,
 } from '../packerAvatars.js';
@@ -46,6 +51,7 @@ const OUTSIDE_SET = new Set(OUTSIDE_ZONES);
 const N_BAYS = { A: 6, default: 8 }; // จำนวนเชลฟ์ (ลึกเข้าผนัง) ต่อโซน — 1=ใกล้ทางเดิน, N=ด้านหลัง
 
 const CHIBI_DRAW_SIZE = CHIBI_SPRITE_METRICS.drawSize;
+const CHIBI_DESK_DRAW_SIZE = CHIBI_SPRITE_METRICS.deskDrawSize || CHIBI_DRAW_SIZE;
 
 function roundRect(ctx, x, y, w, h, r) {
   const rr = Math.min(r, w / 2, h / 2);
@@ -78,7 +84,7 @@ function tile(ctx, x, y, w, h, bg, gc, ts = 20) {
   }
 }
 
-function buildLayout(w, H, nPackers) {
+function buildLayout(w, H, packers) {
   const pad = 16;
   const shelfTop = 52; // เผื่อระยะด้านบนให้หมวกและป้ายชื่อไม่ตัดขอบตอนเดินถึงเชลฟ์ 8
   const roomBottom = Math.round(H * 0.64); // ผนังล่างของห้องคลัง
@@ -136,11 +142,26 @@ function buildLayout(w, H, nPackers) {
     standPos[z] = { x: ox + ow / 2, y: oy + oh * 0.84, face: 1 };
   });
 
-  const home = [];
-  for (let i = 0; i < nPackers; i++) {
-    home.push({ x: pad + 44 + i * ((avail - 88) / Math.max(1, nPackers - 1)), y: mainAisleY, face: 1 });
-  }
-  return { shelfRects, areaRects, aisleRects, standPos, aisleX, mainAisleY, shelfTop, shelfH, roomBottom, doorX, home };
+  // ── โต๊ะคอมพิวเตอร์ประจำหัวหน้า (กิฟ EMP-05) ริมทางเดินหลัก โซน D-E ──
+  const shelfD = shelfRects.D;
+  const shelfE = shelfRects.E;
+  const deskX = (shelfD && shelfE)
+    ? (shelfD.x + shelfE.x + shelfE.w) / 2
+    : pad + avail * 0.36;
+  const deskPos = { x: deskX, y: mainAisleY - 1, face: 1 };
+
+  const packerList = Array.isArray(packers)
+    ? packers
+    : Array.from({ length: Math.max(0, Number(packers) || 0) }, () => ({}));
+  const homeXs = computeMainAisleHomeSlots(packerList, {
+    minX: pad + 44,
+    maxX: w - pad - 44,
+    deskX: deskPos.x,
+    deskClearance: Math.min(76, Math.max(58, w * 0.084)),
+  });
+  const home = homeXs.map((hx) => ({ x: hx, y: mainAisleY, face: 1 }));
+
+  return { shelfRects, areaRects, aisleRects, standPos, aisleX, mainAisleY, shelfTop, shelfH, roomBottom, doorX, deskPos, home };
 }
 
 // ── Warm Apothecary Parchment: โซนนอกอาคาร (L, M, N, S, COOL) ──
@@ -307,11 +328,12 @@ function drawShelfTop(ctx, z, r, active, marks) {
   ctx.stroke();
 }
 
-// ─── 2D Chibi Portrait + Walk Sprite Sheet + Sleep Pose + Pack-Into-Bag Cache ───
+// ─── 2D Chibi Portrait + Walk Sprite Sheet + Sleep Pose + Pack-Into-Bag + Computer Desk Cache ───
 const chibiImageCache = {};
 const chibiSheetCache = {};
 const chibiSleepCache = {};
 const chibiPackCache = {};
+const chibiDeskCache = {};
 if (typeof Image !== 'undefined') {
   ALL_CHIBI_SRCS.forEach((src) => {
     const img = new Image();
@@ -337,9 +359,20 @@ if (typeof Image !== 'undefined') {
     img.src = src;
     chibiPackCache[src] = img;
   });
+  ALL_CHIBI_DESK_SRCS.forEach((src) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    chibiDeskCache[src] = img;
+  });
 }
 
-function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc, packSrc) {
+function getEmptyDeskSprite() {
+  const img = chibiDeskCache[DESK_EMPTY_SRC];
+  return (img && img.complete && img.naturalWidth > 0) ? img : null;
+}
+
+function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc, packSrc, deskSrc = null) {
   const frameSize = CHIBI_SPRITE_METRICS.canvasSize;
   const rawPortrait = chibiImageCache[avatarSrc] || chibiImageCache[DEFAULT_AVATAR_SRC];
   const fallbackPortrait = chibiImageCache[DEFAULT_AVATAR_SRC];
@@ -360,6 +393,12 @@ function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc, packSrc) {
     : (fallbackPack && fallbackPack.complete && fallbackPack.naturalWidth >= frameSize && fallbackPack.naturalHeight >= frameSize ? fallbackPack : null);
   const packCols = packImg ? Math.max(1, Math.floor(packImg.naturalWidth / frameSize)) : 0;
 
+  const rawDesk = deskSrc ? chibiDeskCache[deskSrc] : null;
+  const deskImg = (rawDesk && rawDesk.complete && rawDesk.naturalWidth >= frameSize && rawDesk.naturalHeight >= frameSize)
+    ? rawDesk
+    : null;
+  const deskCols = deskImg ? Math.max(1, Math.floor(deskImg.naturalWidth / frameSize)) : 0;
+
   const sheet = chibiSheetCache[sheetSrc] || chibiSheetCache[DEFAULT_SHEET_SRC];
   if (sheet && sheet.complete && sheet.naturalWidth >= frameSize && sheet.naturalHeight >= frameSize) {
     const grid = inspectSpriteSheetGrid(sheet.naturalWidth, sheet.naturalHeight, frameSize);
@@ -369,6 +408,8 @@ function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc, packSrc) {
       sleepImg,
       packImg,
       packCols,
+      deskImg,
+      deskCols,
       frameSize,
       ...grid,
     };
@@ -380,6 +421,8 @@ function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc, packSrc) {
       sleepImg,
       packImg,
       packCols,
+      deskImg,
+      deskCols,
       frameSize: portraitImg.naturalWidth,
       cols: 1,
       rows: 1,
@@ -558,22 +601,71 @@ function drawWakeBadge(ctx, x, y, wakeT) {
   ctx.restore();
 }
 
+// แผ่นรองพื้นมุมโต๊ะคอมหัวหน้า (โซน D-E ริมทางเดินหลัก)
+function drawDeskWorkstationMat(ctx, deskPos) {
+  if (!deskPos) return;
+  ctx.save();
+  const matW = 68;
+  const matH = 19;
+  const mx = deskPos.x - matW / 2 + 2;
+  const my = deskPos.y - matH / 2 - 2;
+  ctx.fillStyle = 'rgba(124, 82, 199, 0.11)';
+  roundRect(ctx, mx, my, matW, matH, 7);
+  ctx.fill();
+  ctx.strokeStyle = 'rgba(124, 82, 199, 0.30)';
+  ctx.lineWidth = 1.1;
+  roundRect(ctx, mx, my, matW, matH, 7);
+  ctx.stroke();
+  ctx.restore();
+}
+
+// วาดโต๊ะคอมพิวเตอร์ว่าง (เมื่อกิฟลุกเดินออกไปหยิบสินค้าในรอบเบิก) — พิกัด 1:1 ตรงกับภาพตอนนั่ง
+function drawEmptyDeskProp(ctx, deskPos) {
+  if (!deskPos) return;
+  const img = getEmptyDeskSprite();
+  const { x, y } = deskPos;
+
+  ctx.save();
+  ctx.fillStyle = 'rgba(58, 38, 16, 0.21)';
+  ctx.beginPath();
+  ctx.ellipse(x + 2, y + 1.5, 25.5, 5.2, 0, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.restore();
+
+  const localRect = computeChibiSpriteRect(0, 0, CHIBI_DESK_DRAW_SIZE, CHIBI_SPRITE_METRICS, { atDesk: true });
+  ctx.save();
+  ctx.translate(x, y);
+  if (img) {
+    ctx.drawImage(img, localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH);
+  } else {
+    // Fallback โต๊ะไม้โอ๊คจิ๋วระหว่างรอโหลด PNG
+    ctx.fillStyle = '#c59258';
+    ctx.strokeStyle = '#5c3b1a';
+    ctx.lineWidth = 1.5;
+    roundRect(ctx, -18, -22, 38, 14, 3);
+    ctx.fill();
+    ctx.stroke();
+  }
+  ctx.restore();
+}
+
 // วาดเฉพาะร่างตัวละคร + เงา (คืนค่าหัวสำหรับวางป้ายชื่อใน pass ถัดไปเพื่อหลบซ้อนอัตโนมัติ)
 function drawChibiBody(ctx, ch, t, reducedMotion) {
   const x = ch.x;
   const y = ch.y;
   const walking = ch.wp && ch.wp.length > 0;
-  const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc, ch.packSrc);
-  const isSleeping = Boolean(ch.sleeping && !walking);
-  const isPacking = Boolean(!walking && !isSleeping && ch.packT > 0 && !reducedMotion);
+  const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc, ch.packSrc, ch.deskSrc);
+  const isAtDesk = Boolean(ch.atDesk && !walking && sprite?.deskImg);
+  const isSleeping = Boolean(!isAtDesk && ch.sleeping && !walking);
+  const isPacking = Boolean(!walking && !isSleeping && !isAtDesk && ch.packT > 0 && !reducedMotion);
 
-  // คำนวณความสูงเด้ง (เดิน + เก็บใส่กระเป๋า + กระโดดดีใจครบ 100% + นั่งหลับ + สะดุ้งตื่น)
+  // คำนวณความสูงเด้ง (เดิน + เก็บใส่กระเป๋า + กระโดดดีใจครบ 100% + นั่งทำงานคอม + นั่งหลับ + สะดุ้งตื่น)
   let hop = 0;
   let tilt = 0;
   let sx = 1;
   let sy = 1;
 
-  if (!reducedMotion) {
+  if (!reducedMotion && !isAtDesk) {
     if (ch.cheerT > 0) {
       // กระโดดดีใจ 2 จังหวะตอนเพิ่งแพ็คครบ 100%
       const p = 1 - ch.cheerT;
@@ -616,7 +708,7 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
       tilt = Math.sin(t * 0.0014 + ch.idlePhase * 1.7) * 0.022;
     }
 
-    // สะดุ้งตื่นเบา ๆ ตอนเพิ่งลุกจากงีบหลับ (เมื่อมีสแกนเข้าหรือเริ่มจำลอง)
+    // สะดุ้งตื่นเบา ๆ ตอนเพิ่งลุกจากงีบหลับหรือลุกจากโต๊ะคอม (เมื่อมีสแกนเข้าหรือเริ่มจำลอง)
     if (ch.wakeT > 0) {
       const wp = 1 - ch.wakeT;
       const arc = Math.sin(wp * Math.PI);
@@ -635,29 +727,54 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
     }
   }
 
-  // เงาใต้ฝ่าเท้า — ย่อเบา ๆ ตามจังหวะก้าว/กระโดด หรือกว้างนุ่มขึ้นตอนนั่งหลับ
+  // เงาใต้ฝ่าเท้า — ย่อเบา ๆ ตามจังหวะก้าว/กระโดด หรือกว้างครอบโต๊ะ+เก้าอี้ตอนนั่งหน้าคอม
   const eightFrameLift = (walking && sprite?.isEightFrame && !reducedMotion)
     ? Math.abs(Math.sin((ch.walkCycleIdx * Math.PI) / 4)) * 2.8
     : 0;
-  const shadowScale = Math.max(0.68, 1 - (hop + eightFrameLift) / 28);
-  const shadowRx = isSleeping ? 18.5 : 16;
-  const shadowRy = isSleeping ? 5.2 : 4.6;
+  const shadowScale = isAtDesk ? 1 : Math.max(0.68, 1 - (hop + eightFrameLift) / 28);
+  const shadowCx = isAtDesk ? x + 2 : x;
+  const shadowRx = isAtDesk ? 25.5 : (isSleeping ? 18.5 : 16);
+  const shadowRy = isAtDesk ? 5.2 : (isSleeping ? 5.2 : 4.6);
   ctx.save();
-  ctx.fillStyle = isSleeping ? 'rgba(58, 38, 16, 0.24)' : 'rgba(58, 38, 16, 0.21)';
+  ctx.fillStyle = (isSleeping || isAtDesk) ? 'rgba(58, 38, 16, 0.23)' : 'rgba(58, 38, 16, 0.21)';
   ctx.beginPath();
-  ctx.ellipse(x, y + 1.5, shadowRx * shadowScale, shadowRy * shadowScale, 0, 0, Math.PI * 2);
+  ctx.ellipse(shadowCx, y + 1.5, shadowRx * shadowScale, shadowRy * shadowScale, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 
-  const localRect = computeChibiSpriteRect(0, 0, CHIBI_DRAW_SIZE, CHIBI_SPRITE_METRICS, { sleeping: isSleeping });
-  const dirSign = isSleeping ? 1 : (ch.facing < 0 ? -1 : 1);
+  const spriteDrawSize = isAtDesk ? CHIBI_DESK_DRAW_SIZE : CHIBI_DRAW_SIZE;
+  const localRect = computeChibiSpriteRect(0, 0, spriteDrawSize, CHIBI_SPRITE_METRICS, {
+    sleeping: isSleeping,
+    atDesk: isAtDesk,
+  });
+  const dirSign = (isSleeping || isAtDesk) ? 1 : (ch.facing < 0 ? -1 : 1);
 
   ctx.save();
   ctx.translate(x, y - hop);
   ctx.rotate(tilt);
   ctx.scale(dirSign * sx, sy);
   if (sprite) {
-    if (isSleeping && sprite.sleepImg) {
+    if (isAtDesk && sprite.deskImg) {
+      const deskCol = reducedMotion ? 0 : selectDeskTypingFrame(t, { cols: sprite.deskCols });
+      ctx.drawImage(
+        sprite.deskImg,
+        deskCol * sprite.frameSize, 0, sprite.frameSize, sprite.frameSize,
+        localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH
+      );
+      // แสงจอคอมพิวเตอร์สีฟ้าพาสเทลเรืองนุ่ม ๆ ขณะหัวหน้ากำลังพิมพ์งาน
+      if (!reducedMotion) {
+        const glowPulse = 0.08 + 0.05 * Math.sin(t * 0.005);
+        const gx = localRect.drawX + localRect.drawW * 0.67;
+        const gy = localRect.drawY + localRect.drawH * 0.56;
+        const grad = ctx.createRadialGradient(gx, gy, 1, gx, gy, 12);
+        grad.addColorStop(0, `rgba(126, 224, 248, ${glowPulse.toFixed(3)})`);
+        grad.addColorStop(1, 'rgba(126, 224, 248, 0)');
+        ctx.fillStyle = grad;
+        ctx.beginPath();
+        ctx.arc(gx, gy, 12, 0, Math.PI * 2);
+        ctx.fill();
+      }
+    } else if (isSleeping && sprite.sleepImg) {
       ctx.drawImage(sprite.sleepImg, localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH);
     } else if (isPacking && sprite.packImg && !(ch.cheerT > 0)) {
       const packCol = selectPackFrameIndex(ch.packT, { cols: sprite.packCols });
@@ -690,10 +807,13 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
   ctx.restore();
 
   const worldHeadTop = y - hop + localRect.headTop;
+  const pillAnchorX = isAtDesk
+    ? x + spriteDrawSize * (CHIBI_SPRITE_METRICS.deskHeadOffsetXRatio || 0)
+    : x;
   return {
     code: ch.code,
     ch,
-    x,
+    x: pillAnchorX,
     desiredPillY: Math.max(14, worldHeadTop - 9),
     pillW: measureNamePillWidth(ctx, ch.name),
   };
@@ -735,7 +855,7 @@ function drawChibiOverlays(ctx, bodyMeta, resolvedPillY, t, reducedMotion) {
     ctx.restore();
   }
 
-  // ฟองสะดุ้งตื่น (!) สั้น ๆ ตอนเพิ่งลุกจากงีบหลับ
+  // ฟองสะดุ้งตื่น (!) สั้น ๆ ตอนเพิ่งลุกจากงีบหลับหรือลุกจากโต๊ะคอม
   if (ch.wakeT > 0 && !reducedMotion) {
     const wakeX = nearTop ? x + pillW / 2 + 16 : x + pillW / 2 + 10;
     const wakeY = nearTop ? pillY : pillY - 6;
@@ -880,12 +1000,31 @@ function renderScene(ctx, L, chars, particles, zonesInData, w, H, t, reducedMoti
   ctx.textAlign = 'right';
   ctx.fillText('พื้นที่นอกอาคาร', w - 16, rb + 14);
 
+  // แผ่นรองพื้นมุมโต๊ะคอมพิวเตอร์หัวหน้า (โซน D-E)
+  const hasDeskWorker = chars.some(c => Boolean(c.deskSrc));
+  if (hasDeskWorker && L.deskPos) {
+    drawDeskWorkstationMat(ctx, L.deskPos);
+  }
+
   // ฝุ่นเดินด้านหลังตัวละคร
   drawParticles(ctx, particles.filter(p => p.kind === 'dust'));
 
-  // Pass 1: วาดร่างตัวละครเรียงตาม y เพื่อ depth sorting ที่ถูกต้อง
-  const sortedChars = [...chars].sort((a, b) => a.y - b.y);
-  const bodyMetas = sortedChars.map(ch => drawChibiBody(ctx, ch, t, reducedMotion));
+  // Pass 1: วาดโต๊ะคอมว่าง (เมื่อหัวหน้าลุกไปหยิบของ) + ร่างตัวละคร เรียงตาม y เพื่อ depth sorting ที่ถูกต้อง
+  const someoneSeatedAtDesk = chars.some(c => Boolean(c.atDesk && !(c.wp && c.wp.length > 0) && c.deskSrc));
+  const drawItems = chars.map(ch => ({ kind: 'char', y: ch.y, ch }));
+  if (hasDeskWorker && L.deskPos && !someoneSeatedAtDesk) {
+    drawItems.push({ kind: 'emptyDesk', y: L.deskPos.y });
+  }
+  drawItems.sort((a, b) => a.y - b.y || (a.kind === 'emptyDesk' ? -1 : 1));
+
+  const bodyMetas = [];
+  drawItems.forEach(item => {
+    if (item.kind === 'emptyDesk') {
+      drawEmptyDeskProp(ctx, L.deskPos);
+    } else {
+      bodyMetas.push(drawChibiBody(ctx, item.ch, t, reducedMotion));
+    }
+  });
 
   // Pass 2: จัดหลบป้ายชื่อไม่ให้ทับกันแล้วค่อยวาดป้ายชื่อ / → B85 / มงกุฎ / +N ด้านบนสุด
   const resolvedYMap = resolveNamePillLayout(
@@ -982,7 +1121,7 @@ function WarehouseScene({
     spawnSparkles(ch.x + bagOffsetX, ch.y + 8, ch.color, 6, false);
   };
 
-  // Sync metadata/progress (ชื่อ สี สถานะครบ 100% ยอดงาน) เข้า charsRef แบบเรียลไทม์ + กระโดดดีใจตอนครบ 100%
+  // Sync metadata/progress (ชื่อ สี สถานะครบ 100% ยอดงาน โต๊ะคอม) เข้า charsRef แบบเรียลไทม์ + กระโดดดีใจตอนครบ 100%
   useEffect(() => {
     const prevHasCatalog = prevHasCatalogRef.current;
     prevHasCatalogRef.current = hasCatalog;
@@ -1000,6 +1139,7 @@ function WarehouseScene({
         existing.sheetSrc = p.sheetSrc;
         existing.sleepSrc = p.sleepSrc;
         existing.packSrc = p.packSrc;
+        existing.deskSrc = p.deskSrc || null;
         existing.done = p.done;
         existing.pct = p.pct;
         existing.need = p.need;
@@ -1010,21 +1150,36 @@ function WarehouseScene({
         }
         return existing;
       }
-      const homePt = layoutRef.current.home[i] || { x: w / 2, y: layoutRef.current.mainAisleY, face: 1 };
+      const hasDesk = Boolean(p.deskSrc);
+      const startAtDesk = hasDesk && isPackerAtDesk({
+        hasDesk: true,
+        hasCatalog,
+        simActive,
+        walking: false,
+        done: p.done,
+        need: p.need,
+        targetZone: null,
+        lastActive: nowTs,
+        now: nowTs,
+      });
+      const homePt = startAtDesk && layoutRef.current.deskPos
+        ? layoutRef.current.deskPos
+        : (layoutRef.current.home[i] || { x: w / 2, y: layoutRef.current.mainAisleY, face: 1 });
       return {
         code: p.code, name: p.name, color: p.color,
-        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc, packSrc: p.packSrc,
+        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc, packSrc: p.packSrc, deskSrc: p.deskSrc || null,
         done: p.done, pct: p.pct, need: p.need,
-        x: homePt.x, y: layoutRef.current.mainAisleY,
+        x: homePt.x, y: homePt.y,
         facing: 1, turnPop: 0,
         walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
         idlePhase: i * 1.35,
-        sleeping: isPackerSleeping({ hasCatalog, simActive, walking: false, done: p.done, need: p.need, lastActive: nowTs, now: nowTs }),
+        atDesk: startAtDesk,
+        sleeping: isPackerSleeping({ hasDesk, hasCatalog, simActive, walking: false, done: p.done, need: p.need, lastActive: nowTs, now: nowTs }),
         zzzTimer: 260 + i * 240,
         wakeT: 0,
         dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, packT: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
-        lastActive: nowTs, cur: 'home', wp: [],
+        lastActive: nowTs, cur: startAtDesk ? 'desk' : 'home', wp: [],
       };
     });
   }, [packers, w, hasCatalog, simActive]);
@@ -1057,16 +1212,38 @@ function WarehouseScene({
       ch.walkCycleIdx = 0;
       ch.walkStepT = 0;
       ch.lastActive = nowTs;
-      const baseZone = (pzNow[ch.code] || [])[0];
-      const want = (baseZone && layout.standPos[baseZone]) ? baseZone : 'home';
-      const dest = want === 'home'
-        ? { x: (layout.home[i] || { x: w / 2 }).x, y: layout.mainAisleY, face: 1 }
-        : { ...layout.standPos[want] };
-      ch.x = dest.x;
-      ch.y = dest.y;
-      ch.cur = want === 'home' ? 'home' : (OUTSIDE_SET.has(want) ? `${want}:0` : `${want}:`);
-      ch.facing = dest.face < 0 ? -1 : 1;
+      const hasDesk = Boolean(ch.deskSrc);
+      const resetToDesk = hasDesk && layout.deskPos && isPackerAtDesk({
+        hasDesk: true,
+        hasCatalog: curHasCatalog,
+        simActive: curSimActive,
+        walking: false,
+        done: ch.done,
+        need: ch.need,
+        targetZone: null,
+        lastActive: nowTs,
+        now: nowTs,
+      });
+      if (resetToDesk) {
+        ch.x = layout.deskPos.x;
+        ch.y = layout.deskPos.y;
+        ch.cur = 'desk';
+        ch.facing = 1;
+        ch.atDesk = true;
+      } else {
+        const baseZone = (pzNow[ch.code] || [])[0];
+        const want = (baseZone && layout.standPos[baseZone]) ? baseZone : 'home';
+        const dest = want === 'home'
+          ? { x: (layout.home[i] || { x: w / 2 }).x, y: layout.mainAisleY, face: 1 }
+          : { ...layout.standPos[want] };
+        ch.x = dest.x;
+        ch.y = dest.y;
+        ch.cur = want === 'home' ? 'home' : (OUTSIDE_SET.has(want) ? `${want}:0` : `${want}:`);
+        ch.facing = dest.face < 0 ? -1 : 1;
+        ch.atDesk = false;
+      }
       ch.sleeping = isPackerSleeping({
+        hasDesk,
         hasCatalog: curHasCatalog,
         simActive: curSimActive,
         walking: false,
@@ -1138,7 +1315,7 @@ function WarehouseScene({
             ch.lastActive = performance.now();
 
             if (alreadyAtTarget) {
-              // อยู่เชลฟ์/โซนเป้าหมายอยู่แล้ว → กระโดดหยิบของ + เด้ง +1/+2/+3 ทันที
+              // อยู่เชลฟ์/โซนเป้าหมายอยู่แล้ว → เก็บของใส่กระเป๋า + เด้ง +1/+2/+3 ทันที
               triggerArrivalPick(ch, delta);
             } else {
               // ต้องเดินไปเชลฟ์ใหม่ → โชว์แท็ก → B85 ระหว่างเดิน และเก็บยอดไว้เด้งตอนเดินถึง
@@ -1152,7 +1329,7 @@ function WarehouseScene({
     prevProgRef.current = cur;
   }, [scanProgress]);
 
-  // เกมลูป (HiDPI smooth rendering + 8-Frame 2-Dir Walk + Sleeping Zzz + 2-Stage Scan + Smart Overlap)
+  // เกมลูป (HiDPI smooth rendering + 8-Frame 2-Dir Walk + Computer Desk + Sleeping Zzz + 2-Stage Scan + Smart Overlap)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -1163,14 +1340,27 @@ function WarehouseScene({
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.imageSmoothingEnabled = true;
     ctx.imageSmoothingQuality = 'high';
-    const nextLayout = buildLayout(w, H, packers.length);
+    const nextLayout = buildLayout(w, H, dataRef.current.packers || packers);
     layoutRef.current = nextLayout;
 
+    const shouldHeadToDesk = (ch, nowTs) => Boolean(ch.deskSrc) && isPackerAtDesk({
+      hasDesk: true,
+      hasCatalog: dataRef.current.hasCatalog,
+      simActive: dataRef.current.simActive,
+      walking: false,
+      done: ch.done,
+      need: ch.need,
+      targetZone: ch.targetZone,
+      lastActive: ch.lastActive,
+      now: nowTs,
+    });
+
     // จัดกลุ่มผู้ที่อยู่ในโซนนอกอาคารเดียวกันเพื่อกระจายยืนเรียงข้างกันไม่ให้ทับกัน
-    const buildOutsideIndexMap = (charsList, layout) => {
+    const buildOutsideIndexMap = (charsList, layout, nowTs) => {
       const pzNow = dataRef.current.packerZones || {};
       const byZone = new Map();
       charsList.forEach((c) => {
+        if (shouldHeadToDesk(c, nowTs)) return;
         const baseZone = (pzNow[c.code] || [])[0];
         const want = (c.targetZone && layout.standPos[c.targetZone]) ? c.targetZone
           : (baseZone && layout.standPos[baseZone] ? baseZone : 'home');
@@ -1190,7 +1380,10 @@ function WarehouseScene({
       return out;
     };
 
-    const resolveDest = (ch, i, layout, outsideOffsets) => {
+    const resolveDest = (ch, i, layout, outsideOffsets, nowTs) => {
+      if (shouldHeadToDesk(ch, nowTs) && layout.deskPos) {
+        return { want: 'desk', wantKey: 'desk', dest: { ...layout.deskPos } };
+      }
       const pzNow = dataRef.current.packerZones || {};
       const baseZone = (pzNow[ch.code] || [])[0];
       const want = (ch.targetZone && layout.standPos[ch.targetZone]) ? ch.targetZone
@@ -1231,13 +1424,15 @@ function WarehouseScene({
     if (!charsRef.current) {
       const initialChars = packers.map((p, i) => ({
         code: p.code, name: p.name, color: p.color,
-        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc, packSrc: p.packSrc,
+        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc, packSrc: p.packSrc, deskSrc: p.deskSrc || null,
         done: p.done, pct: p.pct, need: p.need,
-        x: nextLayout.home[i].x, y: nextLayout.mainAisleY,
+        x: (nextLayout.home[i] || { x: w / 2 }).x, y: nextLayout.mainAisleY,
         facing: 1, turnPop: 0,
         walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
         idlePhase: i * 1.35,
+        atDesk: false,
         sleeping: isPackerSleeping({
+          hasDesk: Boolean(p.deskSrc),
           hasCatalog: dataRef.current.hasCatalog,
           simActive: dataRef.current.simActive,
           walking: false,
@@ -1252,22 +1447,24 @@ function WarehouseScene({
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
         lastActive: initNow, cur: 'home', wp: [],
       }));
-      const outsideOffsets = buildOutsideIndexMap(initialChars, nextLayout);
+      const outsideOffsets = buildOutsideIndexMap(initialChars, nextLayout, initNow);
       initialChars.forEach((ch, i) => {
-        const { wantKey, dest } = resolveDest(ch, i, nextLayout, outsideOffsets);
+        const { wantKey, dest } = resolveDest(ch, i, nextLayout, outsideOffsets, initNow);
         ch.x = dest.x;
         ch.y = dest.y;
         ch.cur = wantKey;
+        ch.atDesk = Boolean(ch.deskSrc && wantKey === 'desk');
         if (dest.face) setFacing(ch, dest.face, false);
       });
       charsRef.current = initialChars;
     } else {
-      const outsideOffsets = buildOutsideIndexMap(charsRef.current, nextLayout);
+      const outsideOffsets = buildOutsideIndexMap(charsRef.current, nextLayout, initNow);
       charsRef.current.forEach((ch, i) => {
-        const { wantKey, dest } = resolveDest(ch, i, nextLayout, outsideOffsets);
+        const { wantKey, dest } = resolveDest(ch, i, nextLayout, outsideOffsets, initNow);
         ch.x = dest.x;
         ch.y = dest.y;
         ch.cur = wantKey;
+        ch.atDesk = Boolean(ch.deskSrc && wantKey === 'desk');
         ch.wp = [];
         ch.walkingLabel = '';
         if (dest.face) setFacing(ch, dest.face, false);
@@ -1285,14 +1482,24 @@ function WarehouseScene({
       const layout = layoutRef.current;
       const { mainAisleY, roomBottom, doorX } = layout;
       const { zonesInData: liveZones, hasCatalog: curHasCatalog, simActive: curSimActive } = dataRef.current;
-      const outsideOffsets = buildOutsideIndexMap(chars, layout);
+      const outsideOffsets = buildOutsideIndexMap(chars, layout, t);
 
       chars.forEach((ch, i) => {
-        const { want, wantKey, dest } = resolveDest(ch, i, layout, outsideOffsets);
+        const wantsDesk = shouldHeadToDesk(ch, t);
+        if (wantsDesk && ch.targetZone) {
+          // หมดรอบเบิกหรือว่างเกิน 3 นาที → ปิดไฮไลต์เชลฟ์เก่าแล้วเดินกลับมานั่งทำงานหน้าคอม
+          ch.targetZone = null;
+          ch.targetShelf = null;
+          ch.targetLevel = null;
+          ch.targetLocation = '';
+          ch.walkingLabel = '';
+        }
+
+        const { want, wantKey, dest } = resolveDest(ch, i, layout, outsideOffsets, t);
         if (wantKey !== ch.cur) {
           ch.cur = wantKey;
           const curOutside = ch.y > roomBottom;
-          const destOutside = want !== 'home' && OUTSIDE_SET.has(want);
+          const destOutside = want !== 'home' && want !== 'desk' && OUTSIDE_SET.has(want);
           const sameIndoorAisle = !curOutside && !destOutside && Math.abs(ch.x - dest.x) < 28;
           const sameOutsideZone = curOutside && destOutside && Math.abs(ch.y - dest.y) < 30;
           const wp = [];
@@ -1351,7 +1558,7 @@ function WarehouseScene({
             if (Math.abs(dx) > 2) setFacing(ch, dx > 0 ? 1 : -1, true);
             ch.walkingNorth = dy < 0 && Math.abs(dy) >= Math.abs(dx);
 
-            const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc, ch.packSrc);
+            const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc, ch.packSrc, ch.deskSrc);
             const isEightFrame = Boolean(sprite?.isEightFrame);
             const cycleLen = sprite?.cycleLength || 4;
             const stepInterval = computeWalkStepIntervalMs(ch.walkSpeed || 160, isEightFrame);
@@ -1386,8 +1593,16 @@ function WarehouseScene({
           }
         }
 
-        // ประเมินสถานะงีบหลับ (Zzz) และจังหวะสะดุ้งตื่น (!)
+        // ประเมินสถานะนั่งหน้าคอมพิวเตอร์ (กิฟ EMP-05) และจังหวะลุกออกไปช่วยหยิบรอบเบิก (!)
+        const nextAtDesk = Boolean(ch.deskSrc && ch.cur === 'desk' && ch.wp.length === 0 && wantsDesk);
+        if (ch.atDesk && !nextAtDesk) {
+          ch.wakeT = 1;
+        }
+        ch.atDesk = nextAtDesk;
+
+        // ประเมินสถานะงีบหลับ (Zzz) และจังหวะสะดุ้งตื่น (!) สำหรับพนักงานที่ไม่มีโต๊ะคอม
         const nextSleeping = isPackerSleeping({
+          hasDesk: Boolean(ch.deskSrc),
           hasCatalog: curHasCatalog,
           simActive: curSimActive,
           walking: ch.wp.length > 0,
@@ -1451,7 +1666,7 @@ function WarehouseScene({
   const subtitle = simActive
     ? 'โหมดจำลอง · กิลด์คลังยา Anin (ไม่บันทึกและไม่กระทบข้อมูลจริง)'
     : !hasCatalog
-      ? 'กิลด์คลังยา Anin · พนักงานกำลังงีบพักรอใบเบิกสินค้า (Zzz)'
+      ? 'กิลด์คลังยา Anin · รอรอบเบิก (หัวหน้าประจำโต๊ะคอม · ทีมงีบพัก Zzz)'
       : 'กิลด์คลังยา Anin · อัปเดตตำแหน่งตามการสแกนแบบเรียลไทม์';
 
   return (
@@ -1628,6 +1843,7 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
       sheetSrc: avatar.sheetSrc,
       sleepSrc: avatar.sleepSrc,
       packSrc: avatar.packSrc,
+      deskSrc: avatar.deskSrc,
       guildTitle: avatar.title,
       closedBoxes: myBoxes.length,
       skuCount: assigned.length,

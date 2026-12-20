@@ -4,6 +4,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ALL_CHIBI_DESK_SRCS,
   ALL_CHIBI_PACK_SRCS,
   ALL_CHIBI_SHEET_SRCS,
   ALL_CHIBI_SLEEP_SRCS,
@@ -13,6 +14,9 @@ import {
   DEFAULT_PACK_SRC,
   DEFAULT_SHEET_SRC,
   DEFAULT_SLEEP_SRC,
+  DESK_EMPTY_SRC,
+  DESK_TYPING_INTERVAL_MS,
+  DESK_WORKER_CODE,
   PACK_ANIM_DURATION_MS,
   PACKER_AVATARS,
   PACKER_COLORS,
@@ -20,6 +24,7 @@ import {
   SLEEP_IDLE_MS,
   advanceSimulationState,
   computeChibiSpriteRect,
+  computeMainAisleHomeSlots,
   computeOutsideZoneSlotOffset,
   computeRapidPackResetT,
   computeWalkSpeed,
@@ -29,10 +34,12 @@ import {
   hasNewLiveScan,
   inspectSpriteSheetGrid,
   isFootstepContactBeat,
+  isPackerAtDesk,
   isPackerComplete,
   isPackerSleeping,
   resolveDashboardBranchBanner,
   resolveNamePillLayout,
+  selectDeskTypingFrame,
   selectPackFrameIndex,
   selectSpriteFrameCoord,
   selectSpriteFrameSlot,
@@ -455,4 +462,95 @@ test('resolveDashboardBranchBanner resolves normal, mixed urgent, urgent-only, 1
   assert.equal(unlabeled.mode, 'unlabeled');
   assert.equal(unlabeled.branchCode, null);
   assert.equal(unlabeled.branchName, 'ไม่ระบุรหัสสาขา');
+});
+
+test('Gift (EMP-05) computer desk sprite sheet (512x256) and empty desk prop (256x256) are valid RGBA PNGs', () => {
+  const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
+  assert.equal(DESK_WORKER_CODE, 'EMP-05');
+  assert.equal(ALL_CHIBI_DESK_SRCS.length, 2);
+
+  const gift = getPackerAvatar('EMP-05', 4);
+  assert.equal(gift.deskSrc, '/characters/chibi/desk/emp-05.png');
+  for (const code of ['EMP-01', 'EMP-02', 'EMP-03', 'EMP-04', 'EMP-06', 'EMP-07']) {
+    assert.equal(getPackerAvatar(code, 0).deskSrc, null, `${code} should not have a desk sprite`);
+  }
+
+  const giftDeskPath = path.join(PUBLIC_DIR, gift.deskSrc.replace(/^\/+/, ''));
+  assert.ok(fs.existsSync(giftDeskPath), `Missing Gift desk sheet: ${giftDeskPath}`);
+  const giftBuf = fs.readFileSync(giftDeskPath);
+  assert.ok(giftBuf.subarray(0, 8).equals(PNG_SIG));
+  assert.equal(giftBuf.readUInt32BE(16), 512, 'emp-05 desk sheet width should be 512 (2 typing frames)');
+  assert.equal(giftBuf.readUInt32BE(20), 256, 'emp-05 desk sheet height should be 256');
+  assert.equal(giftBuf[25], 6, 'emp-05 desk sheet must be RGBA');
+
+  const emptyDeskPath = path.join(PUBLIC_DIR, DESK_EMPTY_SRC.replace(/^\/+/, ''));
+  assert.ok(fs.existsSync(emptyDeskPath), `Missing empty desk prop: ${emptyDeskPath}`);
+  const emptyBuf = fs.readFileSync(emptyDeskPath);
+  assert.ok(emptyBuf.subarray(0, 8).equals(PNG_SIG));
+  assert.equal(emptyBuf.readUInt32BE(16), 256, 'desk-empty width should be 256');
+  assert.equal(emptyBuf.readUInt32BE(20), 256, 'desk-empty height should be 256');
+  assert.equal(emptyBuf[25], 6, 'desk-empty must be RGBA');
+});
+
+test('isPackerAtDesk keeps Gift at computer by default, walks only during active pick scans, and never sleeps', () => {
+  const t0 = 10_000;
+  // Desk worker NEVER sleeps even without Picklist, with need=0, or after 3-min idle
+  assert.equal(isPackerSleeping({ hasDesk: true, hasCatalog: false, simActive: false, walking: false, done: false, need: 0, lastActive: t0, now: t0 }), false);
+  assert.equal(isPackerSleeping({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: false, need: 0, lastActive: t0, now: t0 }), false);
+  assert.equal(isPackerSleeping({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: false, need: 10, lastActive: t0, now: t0 + SLEEP_IDLE_MS * 2 }), false);
+
+  // Non-desk packer is never at desk
+  assert.equal(isPackerAtDesk({ hasDesk: false, hasCatalog: false, walking: false }), false);
+  // Walking overrides desk pose
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: false, walking: true }), false);
+  // No picklist (รอรอบเบิก) → sits at computer desk
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: false, simActive: false, walking: false, done: false, need: 0, targetZone: null, lastActive: t0, now: t0 }), true);
+  // Picklist loaded, need === 0 → stays at computer desk
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: false, need: 0, targetZone: null, lastActive: t0, now: t0 }), true);
+  // Picklist loaded, need > 0, before first scan (targetZone === null) → stays at computer desk by default
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: false, need: 10, targetZone: null, lastActive: t0, now: t0 + 1000 }), true);
+  // Active picking after scan (targetZone set, < 3 min idle) → leaves desk to pick
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: false, need: 10, targetZone: 'J', lastActive: t0, now: t0 + SLEEP_IDLE_MS - 1 }), false);
+  // Idle >= 3 min during live round → returns to computer desk instead of sleeping
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: false, need: 10, targetZone: 'J', lastActive: t0, now: t0 + SLEEP_IDLE_MS }), true);
+  // Simulation mode: starts at desk until first simulated scan, then picks
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: true, walking: false, done: false, need: 10, targetZone: null, lastActive: t0, now: t0 }), true);
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: true, walking: false, done: false, need: 10, targetZone: 'J', lastActive: t0, now: t0 + SLEEP_IDLE_MS * 2 }), false);
+  // 100% done: celebrates at shelf if she just finished picking (targetZone set); sits at desk with crown if already done on load (!targetZone)
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: true, need: 10, targetZone: 'D', lastActive: t0, now: t0 + SLEEP_IDLE_MS * 2 }), false);
+  assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: true, need: 10, targetZone: null, lastActive: t0, now: t0 }), true);
+
+  // Typing frame alternates smoothly between 0 and 1
+  assert.equal(selectDeskTypingFrame(0), 0);
+  assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS - 1), 0);
+  assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS), 1);
+  assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS * 2), 0);
+
+  // Desk rect uses deskTopPadRatio
+  const deskRect = computeChibiSpriteRect(320, 273, CHIBI_SPRITE_METRICS.deskDrawSize, CHIBI_SPRITE_METRICS, { atDesk: true });
+  assert.ok(deskRect.headTop < 273 && deskRect.headTop > deskRect.drawY);
+});
+
+test('computeMainAisleHomeSlots spaces non-desk sleepers cleanly around Gift D-E desk with zero overlap', () => {
+  const packers = [
+    { code: 'EMP-01', deskSrc: null },
+    { code: 'EMP-02', deskSrc: null },
+    { code: 'EMP-03', deskSrc: null },
+    { code: 'EMP-04', deskSrc: null },
+    { code: 'EMP-05', deskSrc: '/characters/chibi/desk/emp-05.png' },
+    { code: 'EMP-06', deskSrc: null },
+  ];
+  const deskX = 319;
+  const clearance = 74;
+  const slots = computeMainAisleHomeSlots(packers, { minX: 60, maxX: 840, deskX, deskClearance: clearance });
+  assert.equal(slots.length, 6);
+  assert.equal(slots[4], deskX, 'desk worker home slot should align to deskX');
+
+  const otherSlots = slots.filter((_, idx) => idx !== 4).sort((a, b) => a - b);
+  for (const sx of otherSlots) {
+    assert.ok(Math.abs(sx - deskX) >= clearance, `sleeper at x=${sx} overlaps desk clearance [${deskX - clearance}, ${deskX + clearance}]`);
+  }
+  for (let i = 1; i < otherSlots.length; i++) {
+    assert.ok(otherSlots[i] - otherSlots[i - 1] >= 80, `adjacent sleepers too close: ${otherSlots[i - 1]} and ${otherSlots[i]}`);
+  }
 });

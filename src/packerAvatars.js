@@ -32,6 +32,8 @@ export const DEFAULT_AVATAR_SRC = '/characters/chibi/apprentice.png';
 export const DEFAULT_SHEET_SRC = '/characters/chibi/sheets/apprentice.png';
 export const DEFAULT_SLEEP_SRC = '/characters/chibi/sleep/apprentice.png';
 export const DEFAULT_PACK_SRC = '/characters/chibi/pack/apprentice.png';
+export const DESK_EMPTY_SRC = '/characters/chibi/desk/desk-empty.png';
+export const DESK_WORKER_CODE = 'EMP-05';
 
 export const PACKER_AVATARS = {
   'EMP-01': {
@@ -75,6 +77,7 @@ export const PACKER_AVATARS = {
     sheetSrc: '/characters/chibi/sheets/emp-05.png',
     sleepSrc: '/characters/chibi/sleep/emp-05.png',
     packSrc: '/characters/chibi/pack/emp-05.png',
+    deskSrc: '/characters/chibi/desk/emp-05.png',
     color: '#7c52c7',
     accentSoft: '#ece4fa',
     title: 'จอมเวทสแกน',
@@ -93,9 +96,12 @@ export const PACKER_AVATARS = {
 export const CHIBI_SPRITE_METRICS = {
   canvasSize: 256,
   drawSize: 76, // logical CSS px on WarehouseScene canvas
+  deskDrawSize: 77, // สเกลโต๊ะคอม + กิฟ (เทียบขนาดหัว 1:1 กับท่ายืน)
   footPadRatio: 10 / 256,
   topPadRatio: 15 / 256,
   sleepTopPadRatio: 45 / 256,
+  deskTopPadRatio: 20 / 256,
+  deskHeadOffsetXRatio: -32 / 256, // กึ่งกลางหมวกของกิฟบนภาพโต๊ะคอม (เอียงซ้ายจากศูนย์กลางโต๊ะ)
 };
 
 // ระยะเวลาว่างก่อนงีบหลับ (3 นาที) เมื่อมี Picklist แต่ยังไม่มีการสแกน
@@ -103,6 +109,9 @@ export const SLEEP_IDLE_MS = 180_000;
 
 // ระยะเวลาท่าเก็บของใส่กระเป๋าสะพาย 4 เฟรม (F0 ถือกล่อง → F1 เปิดกระเป๋า → F2 หย่อนเก็บ → F3 ปิดกระเป๋ายิ้ม)
 export const PACK_ANIM_DURATION_MS = 560;
+
+// จังหวะสลับเฟรมพิมพ์งานหน้าคอมพิวเตอร์ของหัวหน้า (ms/เฟรม · 2 เฟรม: มือจับเมาส์+พิมพ์ ↔ พิมพ์สองมือยิ้ม)
+export const DESK_TYPING_INTERVAL_MS = 420;
 
 // 4-beat fallback sequence for 3-frame puppet sheets: STRIDE A → IDLE → STRIDE B → IDLE
 export const WALK_FRAME_SEQUENCE = [1, 0, 2, 0];
@@ -127,6 +136,13 @@ export const ALL_CHIBI_PACK_SRCS = [
   DEFAULT_PACK_SRC,
 ];
 
+export const ALL_CHIBI_DESK_SRCS = [
+  ...Object.values(PACKER_AVATARS)
+    .map((entry) => entry.deskSrc)
+    .filter(Boolean),
+  DESK_EMPTY_SRC,
+];
+
 export function getPackerAvatar(code, index = 0) {
   const safeIndex = Math.max(0, Number.isFinite(index) ? Math.floor(index) : 0);
   const entry = code ? PACKER_AVATARS[code] : null;
@@ -137,6 +153,7 @@ export function getPackerAvatar(code, index = 0) {
       sheetSrc: entry.sheetSrc,
       sleepSrc: entry.sleepSrc,
       packSrc: entry.packSrc,
+      deskSrc: entry.deskSrc || null,
       color: entry.color,
       accentSoft: entry.accentSoft,
       title: entry.title,
@@ -149,6 +166,7 @@ export function getPackerAvatar(code, index = 0) {
     sheetSrc: DEFAULT_SHEET_SRC,
     sleepSrc: DEFAULT_SLEEP_SRC,
     packSrc: DEFAULT_PACK_SRC,
+    deskSrc: null,
     color: PACKER_COLORS[safeIndex % PACKER_COLORS.length],
     accentSoft: PACKER_SOFT_COLORS[safeIndex % PACKER_SOFT_COLORS.length],
     title: 'สมาชิกกิลด์ฝึกหัด',
@@ -185,11 +203,13 @@ export function computeRapidPackResetT(currentPackT) {
 
 /**
  * ตัดสินว่าตัวละครควรเข้าสู่ท่านั่งหลับ (Zzz) หรือไม่:
+ * - พนักงานที่มีโต๊ะคอม (กิฟ EMP-05) ไม่หลับ — นั่งทำงานหน้าคอมแทนเสมอ
  * - โหมดจำลอง หรือกำลังเดิน หรือแพ็คครบ 100% แล้ว → ตื่นเสมอ
  * - ยังไม่มีไฟล์ Picklist → หลับทุกคนรอหน้าทางเดินหลัก
  * - มี Picklist แต่คนนี้ไม่มีงาน (need <= 0) หรือไม่มีการสแกนเกิน 3 นาที → งีบหลับ
  */
 export function isPackerSleeping({
+  hasDesk = false,
   hasCatalog = false,
   simActive = false,
   walking = false,
@@ -199,13 +219,112 @@ export function isPackerSleeping({
   now = 0,
   idleThresholdMs = SLEEP_IDLE_MS,
 } = {}) {
-  if (simActive || walking || done) return false;
+  if (hasDesk || simActive || walking || done) return false;
   if (!hasCatalog) return true;
   if (!(Number(need) > 0)) return true;
   if (Number.isFinite(lastActive) && Number.isFinite(now) && (now - lastActive) >= idleThresholdMs) {
     return true;
   }
   return false;
+}
+
+/**
+ * ตัดสินว่าพนักงานประจำโต๊ะคอม (กิฟ EMP-05 · หัวหน้าทีม) ควรนั่งทำงานหน้าคอมที่โซน D-E หรือไม่:
+ * - ไม่มีโต๊ะคอม หรือกำลังเดินอยู่ → false
+ * - ยังไม่มี Picklist (รอรอบเบิก) → นั่งหน้าคอมเป็นค่าเริ่มต้นเสมอ
+ * - แพ็คครบ 100% แล้ว → ถ้ากำลังฉลองที่เชลฟ์ (มี targetZone) ให้ยืนฉลองต่อ; ถ้าเปิดหน้าจอมาตอนครบแล้ว (!targetZone) ให้นั่งหน้าคอมพร้อมมงกุฎ
+ * - โหมดจำลอง → นั่งหน้าคอมจนกว่าจะมีสแกนจำลองแรกเข้า (targetZone != null)
+ * - มี Picklist แต่ไม่มีงาน (need <= 0) หรือยังไม่มีการสแกนรอบนี้ (!targetZone) → นั่งหน้าคอมเป็นค่าเริ่มต้น
+ * - ว่างไม่มีสแกนเกิน 3 นาที (SLEEP_IDLE_MS) → เดินกลับมานั่งทำงานหน้าคอมแทนการหลับ
+ */
+export function isPackerAtDesk({
+  hasDesk = false,
+  hasCatalog = false,
+  simActive = false,
+  walking = false,
+  done = false,
+  need = 0,
+  targetZone = null,
+  lastActive = 0,
+  now = 0,
+  idleThresholdMs = SLEEP_IDLE_MS,
+} = {}) {
+  if (!hasDesk || walking) return false;
+  if (!hasCatalog) return true;
+  if (done) return !targetZone;
+  if (simActive) return !targetZone;
+  if (!(Number(need) > 0)) return true;
+  if (!targetZone) return true;
+  if (Number.isFinite(lastActive) && Number.isFinite(now) && (now - lastActive) >= idleThresholdMs) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * เลือกเฟรมพิมพ์งานหน้าคอมพิวเตอร์ (0 ↔ 1) ตามเวลาปัจจุบัน
+ */
+export function selectDeskTypingFrame(timeMs, { cols = 2, intervalMs = DESK_TYPING_INTERVAL_MS } = {}) {
+  const total = Math.max(1, Math.floor(Number(cols) || 2));
+  const step = Math.max(50, Number(intervalMs) || DESK_TYPING_INTERVAL_MS);
+  const t = Math.max(0, Number(timeMs) || 0);
+  return Math.floor(t / step) % total;
+}
+
+/**
+ * จัดตำแหน่งจุดพัก/งีบหลับตามแนวทางเดินหลักสำหรับพนักงานที่ไม่มีโต๊ะคอม
+ * โดยเว้นระยะปลอดภัยรอบโต๊ะคอม (deskX ± deskClearance) เพื่อไม่ให้นั่งซ้อนทับโต๊ะคอมโซน D-E
+ * คืนอาเรย์ยาวเท่าจำนวน packers (index ตรงกับ packers; คนที่มีโต๊ะคอมจะได้ deskX)
+ */
+export function computeMainAisleHomeSlots(
+  packers = [],
+  { minX = 60, maxX = 840, deskX = null, deskClearance = 74 } = {}
+) {
+  const list = Array.isArray(packers) ? packers : [];
+  const n = list.length;
+  if (n === 0) return [];
+
+  const safeMin = Number(minX) || 0;
+  const safeMax = Math.max(safeMin, Number(maxX) || safeMin);
+  const hasDeskSpot = Number.isFinite(deskX) && list.some((p) => Boolean(p?.deskSrc || p?.hasDesk));
+
+  const spreadRange = (start, end, count) => {
+    if (count <= 0) return [];
+    if (count === 1) return [(start + end) / 2];
+    const span = Math.max(0, end - start);
+    return Array.from({ length: count }, (_, idx) => start + (idx * span) / (count - 1));
+  };
+
+  if (!hasDeskSpot) {
+    return spreadRange(safeMin, safeMax, n);
+  }
+
+  const nonDeskIndices = [];
+  list.forEach((p, idx) => {
+    if (!(p?.deskSrc || p?.hasDesk)) nonDeskIndices.push(idx);
+  });
+
+  const leftEnd = Math.max(safeMin, deskX - deskClearance);
+  const rightStart = Math.min(safeMax, deskX + deskClearance);
+  const totalSpan = Math.max(1, safeMax - safeMin);
+  const leftShare = Math.max(0, Math.min(1, (deskX - safeMin) / totalSpan));
+
+  let leftCount = Math.round(nonDeskIndices.length * leftShare);
+  if (leftEnd - safeMin < 36) leftCount = 0;
+  if (safeMax - rightStart < 36) leftCount = nonDeskIndices.length;
+  const rightCount = nonDeskIndices.length - leftCount;
+
+  const leftMargin = leftCount >= 2 ? Math.min(20, (leftEnd - safeMin) * 0.12) : 0;
+  const rightMargin = rightCount >= 2 ? Math.min(24, (safeMax - rightStart) * 0.08) : 0;
+  const leftXs = spreadRange(safeMin + leftMargin, Math.max(safeMin + leftMargin, leftEnd - leftMargin), leftCount);
+  const rightXs = spreadRange(rightStart + rightMargin, Math.max(rightStart + rightMargin, safeMax - rightMargin), rightCount);
+  const combinedXs = [...leftXs, ...rightXs];
+
+  const result = new Array(n).fill(deskX);
+  nonDeskIndices.forEach((origIdx, slotIdx) => {
+    result[origIdx] = combinedXs[slotIdx] ?? ((safeMin + safeMax) / 2);
+  });
+  return result;
 }
 
 /**
@@ -216,10 +335,15 @@ export function computeChibiSpriteRect(
   y,
   drawSize = CHIBI_SPRITE_METRICS.drawSize,
   metrics = CHIBI_SPRITE_METRICS,
-  { sleeping = false } = {}
+  { sleeping = false, atDesk = false } = {}
 ) {
   const footPad = drawSize * metrics.footPadRatio;
-  const topPad = drawSize * (sleeping ? (metrics.sleepTopPadRatio ?? metrics.topPadRatio) : metrics.topPadRatio);
+  const topPadRatio = atDesk
+    ? (metrics.deskTopPadRatio ?? metrics.topPadRatio)
+    : sleeping
+      ? (metrics.sleepTopPadRatio ?? metrics.topPadRatio)
+      : metrics.topPadRatio;
+  const topPad = drawSize * topPadRatio;
   const drawX = x - drawSize / 2;
   const drawY = y - drawSize + footPad;
   const headTop = drawY + topPad;
