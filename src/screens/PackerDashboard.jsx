@@ -87,9 +87,12 @@ function tile(ctx, x, y, w, h, bg, gc, ts = 20) {
 function buildLayout(w, H, packers) {
   const pad = 16;
   const shelfTop = 52; // เผื่อระยะด้านบนให้หมวกและป้ายชื่อไม่ตัดขอบตอนเดินถึงเชลฟ์ 8
-  const roomBottom = Math.round(H * 0.64); // ผนังล่างของห้องคลัง
-  const mainAisleY = roomBottom - 20;      // ทางเดินหลัก (ในห้อง)
-  const shelfH = mainAisleY - 14 - shelfTop;
+  const mainAisleBandH = 128; // ขยายความกว้างทางเดินหลักให้เลนเดินผ่านห่างจากโต๊ะคอม ~92px (หัว+ป้ายชื่อไม่ทับโต๊ะกิฟ)
+  const outdoorH = 132;
+  const roomBottom = Math.max(290, H - outdoorH - 34); // ผนังล่างของห้องคลัง (= 388 เมื่อ H = 554)
+  const aisleTop = roomBottom - mainAisleBandH;        // ขอบบนทางเดินหลักใต้ชั้นวาง A-K (= 260)
+  const mainAisleY = roomBottom - 20;                  // เลนเดินหลักด้านล่าง ห่างจากโต๊ะคอม ~92px (= 368)
+  const shelfH = Math.max(140, aisleTop - shelfTop);
   const doorX = w / 2;
 
   const segs = [
@@ -142,13 +145,13 @@ function buildLayout(w, H, packers) {
     standPos[z] = { x: ox + ow / 2, y: oy + oh * 0.84, face: 1 };
   });
 
-  // ── โต๊ะคอมพิวเตอร์ประจำหัวหน้า (กิฟ EMP-05) ริมทางเดินหลัก โซน D-E ──
+  // ── โต๊ะคอมพิวเตอร์ประจำหัวหน้า (กิฟ EMP-05) ชิดหน้าโซน D-E แยกจากเลนเดินหลักด้านล่าง ──
   const shelfD = shelfRects.D;
   const shelfE = shelfRects.E;
   const deskX = (shelfD && shelfE)
     ? (shelfD.x + shelfE.x + shelfE.w) / 2
     : pad + avail * 0.36;
-  const deskPos = { x: deskX, y: mainAisleY - 1, face: 1 };
+  const deskPos = { x: deskX, y: aisleTop + 16, face: 1 };
 
   const packerList = Array.isArray(packers)
     ? packers
@@ -161,7 +164,7 @@ function buildLayout(w, H, packers) {
   });
   const home = homeXs.map((hx) => ({ x: hx, y: mainAisleY, face: 1 }));
 
-  return { shelfRects, areaRects, aisleRects, standPos, aisleX, mainAisleY, shelfTop, shelfH, roomBottom, doorX, deskPos, home };
+  return { shelfRects, areaRects, aisleRects, standPos, aisleX, aisleTop, mainAisleY, shelfTop, shelfH, roomBottom, doorX, deskPos, home };
 }
 
 // ── Warm Apothecary Parchment: โซนนอกอาคาร (L, M, N, S, COOL) ──
@@ -948,23 +951,23 @@ function renderScene(ctx, L, chars, particles, zonesInData, w, H, t, reducedMoti
     tile(ctx, ar.x, ar.y, ar.w, ar.h, '#ebe2ce', 'rgba(105, 84, 52, 0.065)', 20)
   );
 
-  const aisleTop = L.mainAisleY - 14;
+  const aisleTop = L.aisleTop ?? (L.mainAisleY - 14);
   tile(ctx, 10, aisleTop, w - 20, (rb - 10) - aisleTop, '#e4d9c0', 'rgba(102, 82, 50, 0.075)', 20);
 
   ctx.strokeStyle = 'rgba(148, 114, 62, 0.28)';
   ctx.lineWidth = 1.25;
   ctx.setLineDash([8, 7]);
-  const midY = aisleTop + ((rb - 10) - aisleTop) / 2;
+  const laneY = L.mainAisleY;
   ctx.beginPath();
-  ctx.moveTo(16, midY);
-  ctx.lineTo(w - 16, midY);
+  ctx.moveTo(16, laneY);
+  ctx.lineTo(w - 16, laneY);
   ctx.stroke();
   ctx.setLineDash([]);
 
-  ctx.fillStyle = 'rgba(105, 82, 48, 0.62)';
+  ctx.fillStyle = 'rgba(105, 82, 48, 0.68)';
   ctx.font = '600 11px system-ui, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText('ทางเดินหลัก', 18, L.mainAisleY - 17);
+  ctx.fillText('ทางเดินหลัก', 18, aisleTop + 14);
   ctx.restore();
 
   ctx.strokeStyle = '#8b6f4e';
@@ -1053,7 +1056,7 @@ function WarehouseScene({
   const wrapRef = useRef(null);
   const canvasRef = useRef(null);
   const [w, setW] = useState(900);
-  const H = 460;
+  const H = 554;
 
   const skuZone = {}, skuLocation = {};
   Object.values(catalogByPacker).forEach(items => items.forEach(it => {

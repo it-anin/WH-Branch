@@ -21,7 +21,7 @@ description: Use when touching src/screens/PackerDashboard.jsx or src/packerAvat
 - **เป็นแค่การแสดงผล** อ่านจาก `scanProgress` + `catalogByPacker` (location) — **ไม่เขียน Firestore, ไม่แตะ flow สแกน/รับสินค้า**
 - **โทนฉาก (Warm Apothecary Parchment):**
   - ผังคลังจริง (hardcoded): ในห้อง = `A` ชิดผนังซ้าย · คู่ `B-C / D-E / F-G / H-I / J-K` หลังชนกัน · ทางเดินหลักล่าง · ประตูกลาง (`ZONE_AISLE`, `buildLayout()`)
-  - `N_BAYS = { A: 6, default: 8 }` — โซน A มี 6 เชลฟ์, โซนอื่น 8 เชลฟ์ (นับจากทางเดินหลักเข้าผนัง); `shelfTop = 52`, `H = 460` เพื่อกันหมวก/ป้ายชื่อตัดขอบบนเมื่อยืนเชลฟ์ 8
+  - `N_BAYS = { A: 6, default: 8 }` — โซน A มี 6 เชลฟ์, โซนอื่น 8 เชลฟ์ (นับจากทางเดินหลักเข้าผนัง); `shelfTop = 52`, `H = 554` ขยายความกว้างทางเดินหลัก (`mainAisleBandH = 128px`) แยกเลนโต๊ะคอม (`aisleTop + 16`) ออกจากเลนเดินผ่าน (`mainAisleY = roomBottom - 20`, ห่างกัน ~92px) เพื่อไม่ให้ตัวละครและป้ายชื่อทับโต๊ะคอมกิฟ และกันหมวก/ป้ายชื่อตัดขอบบนเมื่อยืนเชลฟ์ 8
   - ชั้นวางไม้โอ๊คมุมมน (`drawShelfTop`) + หัวป้ายไม้วอลนัท · โซนนอกอาคาร (`OUTSIDE_ZONES = L, M, N, S, COOL`) พื้นลานลังไม้และโซน `COOL` โทนผลึกน้ำแข็งฟ้าพาสเทล (`drawArea`)
 - **Location parsing & highlight:** `skuLocation = { [sku]: locationString }` parse `"B65"` → เชลฟ์ 6, ชั้น 5 ด้วย regex `/^[A-Za-z]+(\d)(\d)?/` → highlight เบย์ด้วยสีประจำตัวพนักงาน + โค้ด location + `L[ชั้น]`
 - **เดิน & pathing:**
