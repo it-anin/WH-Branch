@@ -87,11 +87,11 @@ function tile(ctx, x, y, w, h, bg, gc, ts = 20) {
 function buildLayout(w, H, packers) {
   const pad = 16;
   const shelfTop = 52; // เผื่อระยะด้านบนให้หมวกและป้ายชื่อไม่ตัดขอบตอนเดินถึงเชลฟ์ 8
-  const mainAisleBandH = 128; // ขยายความกว้างทางเดินหลักให้เลนเดินผ่านห่างจากโต๊ะคอม ~92px (หัว+ป้ายชื่อไม่ทับโต๊ะกิฟ)
+  const mainAisleBandH = 128; // ขยายความกว้างทางเดินหลัก แยกเลนเดินชิดชั้นวาง (บน) ออกจากมุมโต๊ะคอมติดขอบประตู (ล่าง)
   const outdoorH = 132;
   const roomBottom = Math.max(290, H - outdoorH - 34); // ผนังล่างของห้องคลัง (= 388 เมื่อ H = 554)
   const aisleTop = roomBottom - mainAisleBandH;        // ขอบบนทางเดินหลักใต้ชั้นวาง A-K (= 260)
-  const mainAisleY = roomBottom - 20;                  // เลนเดินหลักด้านล่าง ห่างจากโต๊ะคอม ~92px (= 368)
+  const mainAisleY = aisleTop + 20;                    // เลนเดินหลักชิดชั้นวาง A-K (= 280)
   const shelfH = Math.max(140, aisleTop - shelfTop);
   const doorX = w / 2;
 
@@ -145,13 +145,9 @@ function buildLayout(w, H, packers) {
     standPos[z] = { x: ox + ow / 2, y: oy + oh * 0.84, face: 1 };
   });
 
-  // ── โต๊ะคอมพิวเตอร์ประจำหัวหน้า (กิฟ EMP-05) ชิดหน้าโซน D-E แยกจากเลนเดินหลักด้านล่าง ──
-  const shelfD = shelfRects.D;
-  const shelfE = shelfRects.E;
-  const deskX = (shelfD && shelfE)
-    ? (shelfD.x + shelfE.x + shelfE.w) / 2
-    : pad + avail * 0.36;
-  const deskPos = { x: deskX, y: aisleTop + 16, face: 1 };
+  // ── โต๊ะคอมพิวเตอร์ประจำหัวหน้า (กิฟ EMP-05) ชิดผนังล่างติดขอบประตู (ฝั่งซ้ายประตู โซน D-E) ──
+  const deskX = Math.max(pad + 56, doorX - 72);
+  const deskPos = { x: deskX, y: roomBottom - 14, face: 1 };
 
   const packerList = Array.isArray(packers)
     ? packers
@@ -967,7 +963,7 @@ function renderScene(ctx, L, chars, particles, zonesInData, w, H, t, reducedMoti
   ctx.fillStyle = 'rgba(105, 82, 48, 0.68)';
   ctx.font = '600 11px system-ui, sans-serif';
   ctx.textAlign = 'left';
-  ctx.fillText('ทางเดินหลัก', 18, aisleTop + 14);
+  ctx.fillText('ทางเดินหลัก', 18, rb - 16);
   ctx.restore();
 
   ctx.strokeStyle = '#8b6f4e';
