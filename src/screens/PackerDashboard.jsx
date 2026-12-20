@@ -1680,7 +1680,7 @@ function WarehouseScene({
   const subtitle = simActive
     ? 'โหมดจำลอง · กิลด์คลังยา Anin (ไม่บันทึกและไม่กระทบข้อมูลจริง)'
     : !hasCatalog
-      ? 'กิลด์คลังยา Anin · รอรอบเบิก (หัวหน้าประจำโต๊ะคอม · ทีมงีบพัก Zzz)'
+      ? ''
       : 'กิลด์คลังยา Anin · อัปเดตตำแหน่งตามการสแกนแบบเรียลไทม์';
 
   return (
@@ -1690,9 +1690,11 @@ function WarehouseScene({
           <div style={{ fontFamily: 'system-ui', fontSize: 24, fontWeight: 700 }}>
             👤 มุมมองพนักงาน
           </div>
-          <div style={{ fontFamily: 'system-ui', fontSize: 13, color: 'var(--mute)' }}>
-            {subtitle}
-          </div>
+          {subtitle && (
+            <div style={{ fontFamily: 'system-ui', fontSize: 13, color: 'var(--mute)' }}>
+              {subtitle}
+            </div>
+          )}
         </div>
         {headerRight}
       </div>
