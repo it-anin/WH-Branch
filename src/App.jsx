@@ -1637,7 +1637,7 @@ export default function App() {
           (clip ไม่สร้าง scroll container/containing block → ไม่กระทบ sticky/fixed; modal อยู่นอก canvas อยู่แล้ว) */}
       <div style={{ overflowX: 'clip' }}>
       {/* key={tab} → remount ทุกครั้งที่สลับ tab ให้ .tab-slide เล่นซ้ำ; --dir = ทิศเลื่อน (คอสเมติกล้วน ไม่แตะ flow) */}
-      <div key={tab} className={`canvas tab-slide${!showAll && (tab === 'closed' || tab === 'qr') ? ' canvas-wide' : ''}`} style={{ '--dir': tabDirRef.current }}>
+      <div key={tab} className={`canvas tab-slide${!showAll && (tab === 'flow' || tab === 'closed' || tab === 'qr') ? ' canvas-wide' : ''}`} style={{ '--dir': tabDirRef.current }}>
         {(showAll || tab === 'flow') && (
           <>
             <div className="screen-label">

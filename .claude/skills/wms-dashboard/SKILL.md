@@ -15,14 +15,15 @@ description: Use when touching src/screens/PackerDashboard.jsx or src/packerAvat
 - `scanProgress` ข้าม-reference กับ `boxes` เพื่อหา packer ของแต่ละ in-progress box
 - Props: `catalogByPacker, catalogMeta, boxes, itemsByBox, PACKERS, scanProgress, branchCode = null`
 - **สิทธิ์ฝั่งสาขา (`SRC`, `KKL`, `SSS` — Desktop เท่านั้น):** `ROLE_TABS.branch = ['receive', 'flow']` (หน้าแรกหลังล็อกอินยังคงเป็น `📥 รับสินค้า (สาขา)`, มีแท็บ `Dashboard` ให้กดสลับดูได้) · ส่ง `branchCode={profile.code}` เข้า `PackerDashboard` เพื่อกรองข้อมูลขาด 100% ผ่าน `scopeDashboardDataForBranch` (เห็นเฉพาะรอบปกติ `Picklist_<สาขา>` และเบิกด่วน `Picklist_เบิกด่วน_<สาขา>` ของสาขาตัวเอง · ซ่อนปุ่ม `🧪 ทดลองจำลอง` · ถ้าคลังกำลังทำสาขาอื่นจะเห็น `รอรอบเบิก` และไม่ต่อ `progress` listener เพื่อรักษาโควต้า Firestore)
-- การ์ด **📦 ภาพรวมรายคน**: แสดงเหรียญพาร์ชเมนต์ Chibi (`88×88px`) ด้านบนเหนือชื่อ + รหัส + `Doughnut` `%` + ยอดชิ้น + mini progress bar · เมื่อ `isPackerComplete(need, got)` เป็นจริง จะขึ้นแบดจ์ **`👑 ครบแล้ว!`** และกรอบทองละมุน
+- การ์ด **📦 ภาพรวมรายคน**: แสดงเหรียญพาร์ชเมนต์ Chibi (`104×104px`) ด้านบนเหนือชื่อ + รหัส + `Doughnut` `%` + ยอดชิ้น + mini progress bar · เมื่อ `isPackerComplete(need, got)` เป็นจริง จะขึ้นแบดจ์ **`👑 ครบแล้ว!`** และกรอบทองละมุน
+- แท็บ Dashboard (`tab === 'flow'`) ใช้ `.canvas-wide` (`max-width: 1920px`) เช่นเดียวกับหน้าส่งออก/QR เพื่อให้ผังคลังขยายเต็มจอ Desktop และมองเห็นรายละเอียดตัวละครชัดเจน
 
 ### WarehouseScene — มุมมองคลังจำลอง 2D Chibi Fantasy (อ่านอย่างเดียว ไม่แตะ flow)
 - **เป้าหมาย:** วิช่วลไลซ์เรียลไทม์ — ตัวการ์ตูน 2D Chibi Fantasy Illustration (กิลด์คลังยา Anin, Unisex) เดินไปโซน/เชลฟ์ที่ "เพิ่งสแกน" ตามผังคลังจริง วาดด้วย HiDPI `<canvas>` (`devicePixelRatio` สูงสุด 2×, `imageSmoothingEnabled = true`, ไม่ใช้ `pixelated`) ใน [`PackerDashboard.jsx`](src/screens/PackerDashboard.jsx)
 - **เป็นแค่การแสดงผล** อ่านจาก `scanProgress` + `catalogByPacker` (location) — **ไม่เขียน Firestore, ไม่แตะ flow สแกน/รับสินค้า**
 - **โทนฉาก (Warm Apothecary Parchment):**
-  - ผังคลังจริง (hardcoded): ในห้อง = `A` ชิดผนังซ้าย · คู่ `B-C / D-E / F-G / H-I / J-K` หลังชนกัน · ทางเดินหลักล่าง · ประตูกลาง (`ZONE_AISLE`, `buildLayout()`)
-  - `N_BAYS = { A: 6, default: 8 }` — โซน A มี 6 เชลฟ์, โซนอื่น 8 เชลฟ์ (นับจากทางเดินหลักเข้าผนัง); `shelfTop = 52`, `H = 554` ขยายความกว้างทางเดินหลัก (`mainAisleBandH = 128px`) แยกเลนเดินพนักงานชิดชั้นวาง (`mainAisleY = aisleTop + 20`) ออกจากมุมโต๊ะคอมกิฟชิดขอบประตู (`deskPos = doorX - 72, roomBottom - 14`, ห่างกัน ~94px) เพื่อไม่ให้ตัวละครและป้ายชื่อทับโต๊ะคอม และกันหมวก/ป้ายชื่อตัดขอบบนเมื่อยืนเชลฟ์ 8
+  - ผังคลังจริง (hardcoded): ในห้อง = `A` ชิดผนังซ้าย · คู่ `B-C / D-E / F-G / H-I / J-K` หลังชนกัน · ทางเดินระหว่างชั้นกว้าง `1.6×` ของความกว้างชั้นวาง · ทางเดินหลักล่าง · ประตูกลาง (`ZONE_AISLE`, `buildLayout()`)
+  - `N_BAYS = { A: 6, default: 8 }` — โซน A มี 6 เชลฟ์, โซนอื่น 8 เชลฟ์ (นับจากทางเดินหลักเข้าผนัง); สเกลตัวละครและความสูงผังคลังคำนวณแบบ Responsive ผ่าน `computeWarehouseSceneMetrics(w)` (`drawSize = 95–128px`, `deskDrawSize = 97–130px`, `canvasHeight ≈ 638–848px`) โดยรักษาความกว้างทางเดินหลัก `1.56 × drawSize` แยกเลนเดินพนักงานชิดชั้นวาง (`mainAisleY = aisleTop + 0.24 × drawSize`) ออกจากมุมโต๊ะคอมกิฟชิดขอบประตู (`deskPos.y = roomBottom - 0.16 × drawSize`) ให้ป้ายชื่อ `"กิฟ"` อยู่ใต้เท้าพนักงานที่เดินผ่านเสมอ และกันหมวก/ป้ายชื่อตัดขอบบนเมื่อยืนเชลฟ์ 8
   - ชั้นวางไม้โอ๊คมุมมน (`drawShelfTop`) + หัวป้ายไม้วอลนัท · โซนนอกอาคาร (`OUTSIDE_ZONES = L, M, N, S, COOL`) พื้นลานลังไม้และโซน `COOL` โทนผลึกน้ำแข็งฟ้าพาสเทล (`drawArea`)
 - **Location parsing & highlight:** `skuLocation = { [sku]: locationString }` parse `"B65"` → เชลฟ์ 6, ชั้น 5 ด้วย regex `/^[A-Za-z]+(\d)(\d)?/` → highlight เบย์ด้วยสีประจำตัวพนักงาน + โค้ด location + `L[ชั้น]`
 - **เดิน & pathing:**

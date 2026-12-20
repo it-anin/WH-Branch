@@ -29,6 +29,7 @@ import {
   computeRapidPackResetT,
   computeWalkSpeed,
   computeWalkStepIntervalMs,
+  computeWarehouseSceneMetrics,
   createSimulationScenario,
   getPackerAvatar,
   hasActivePicklistForBranch,
@@ -696,4 +697,37 @@ test('hasActivePicklistForBranch and scopeDashboardDataForBranch strictly isolat
   assert.equal(srcBothBanner.mode, 'normal');
   assert.equal(srcBothBanner.branchCode, 'SRC');
   assert.equal(srcBothBanner.urgent?.code, 'SRC');
+});
+
+test('computeWarehouseSceneMetrics scales Chibi detail smoothly across desktop widths while preserving desk/aisle clearance', () => {
+  const narrow = computeWarehouseSceneMetrics(960);
+  const medium = computeWarehouseSceneMetrics(1200);
+  const wide = computeWarehouseSceneMetrics(1520);
+
+  assert.ok(narrow.drawSize >= 95 && narrow.drawSize < medium.drawSize);
+  assert.ok(medium.drawSize >= 110 && medium.drawSize < wide.drawSize);
+  assert.equal(wide.drawSize, 128);
+  assert.ok(wide.deskDrawSize > wide.drawSize);
+  assert.ok(narrow.canvasHeight < medium.canvasHeight && medium.canvasHeight < wide.canvasHeight);
+
+  // At every width, Gift's name pill top edge must sit strictly below mainAisleY (walking staff feet)
+  // and Bay 8 / outdoor COOL sprites must fit comfortably inside the canvas
+  [narrow, medium, wide].forEach((m) => {
+    const mainAisleY = m.aisleTop + Math.round(m.drawSize * 0.24);
+    const deskY = m.roomBottom - Math.round(m.drawSize * 0.16);
+    const deskRect = computeChibiSpriteRect(0, deskY, m.deskDrawSize, CHIBI_SPRITE_METRICS, { atDesk: true });
+    const giftPillTop = deskRect.headTop - 10 - 10; // desiredPillY = headTop - 10, half pillH = 10
+    assert.ok(
+      giftPillTop > mainAisleY,
+      `Gift pill top (${giftPillTop.toFixed(1)}) must remain below mainAisleY (${mainAisleY}) at drawSize=${m.drawSize}`
+    );
+
+    const oy = m.roomBottom + 20;
+    const outdoorStandY = oy + m.outdoorH * 0.88;
+    const outdoorRect = computeChibiSpriteRect(0, outdoorStandY, m.drawSize, CHIBI_SPRITE_METRICS);
+    assert.ok(
+      outdoorRect.headTop - 20 > oy + 21,
+      `Outdoor sprite pill top must sit below zone badge at drawSize=${m.drawSize}`
+    );
+  });
 });

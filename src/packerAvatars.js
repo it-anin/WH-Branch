@@ -101,14 +101,48 @@ export const PACKER_AVATARS = {
 
 export const CHIBI_SPRITE_METRICS = {
   canvasSize: 256,
-  drawSize: 76, // logical CSS px on WarehouseScene canvas
-  deskDrawSize: 77, // สเกลโต๊ะคอม + กิฟ (เทียบขนาดหัว 1:1 กับท่ายืน)
+  drawSize: 110, // logical CSS px on WarehouseScene canvas (base at ~1160px; scales 95–128px responsively)
+  deskDrawSize: 112, // สเกลโต๊ะคอม + กิฟ (เทียบขนาดหัว 1:1 กับท่ายืน)
   footPadRatio: 10 / 256,
   topPadRatio: 15 / 256,
   sleepTopPadRatio: 45 / 256,
   deskTopPadRatio: 20 / 256,
   deskHeadOffsetXRatio: -32 / 256, // กึ่งกลางหมวกของกิฟบนภาพโต๊ะคอม (เอียงซ้ายจากศูนย์กลางโต๊ะ)
 };
+
+/**
+ * คำนวณสเกลตัวละคร Chibi และความสูงผังคลังแบบปรับตามความกว้างจอ Desktop อัตโนมัติ
+ * เพื่อให้เห็นรายละเอียดใบหน้า ชุด อุปกรณ์ และโต๊ะคอมชัดเจน พร้อมคงระยะห่างเลนเดินชิดชั้นวาง ↔ โต๊ะคอมกิฟไม่ให้ทับกัน
+ */
+export function computeWarehouseSceneMetrics(containerWidth = 1200) {
+  const w = Math.max(640, Number(containerWidth) || 1200);
+  const scale = Math.max(0.86, Math.min(1.16, w / 1160));
+  const drawSize = Math.round(CHIBI_SPRITE_METRICS.drawSize * scale);
+  const deskDrawSize = Math.round(CHIBI_SPRITE_METRICS.deskDrawSize * scale);
+  const propScale = drawSize / 76;
+
+  const shelfTop = Math.round(drawSize * 0.78);
+  const shelfH = Math.round(drawSize * 2.45);
+  const mainAisleBandH = Math.round(drawSize * 1.56);
+  const outdoorH = Math.round(drawSize * 1.55);
+  const aisleTop = shelfTop + shelfH;
+  const roomBottom = aisleTop + mainAisleBandH;
+  const canvasHeight = roomBottom + 20 + outdoorH + 16;
+
+  return {
+    scale,
+    propScale,
+    drawSize,
+    deskDrawSize,
+    shelfTop,
+    shelfH,
+    aisleTop,
+    mainAisleBandH,
+    roomBottom,
+    outdoorH,
+    canvasHeight,
+  };
+}
 
 // ระยะเวลาว่างก่อนงีบหลับ (3 นาที) เมื่อมี Picklist แต่ยังไม่มีการสแกน
 export const SLEEP_IDLE_MS = 180_000;
