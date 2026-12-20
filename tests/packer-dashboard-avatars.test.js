@@ -363,6 +363,8 @@ test('resolveDashboardBranchBanner resolves normal, mixed urgent, urgent-only, 1
   const empty = resolveDashboardBranchBanner({ catalogMeta: null, catalogByPacker: {}, simActive: false, totalNeed: 0, totalGot: 0 });
   assert.equal(empty.mode, 'empty');
   assert.equal(empty.branchCode, null);
+  assert.equal(empty.branchName, 'รอรอบเบิก');
+  assert.equal(empty.metaText, '');
   assert.equal(empty.urgent, null);
 
   // 2. Simulation mode overrides real metadata

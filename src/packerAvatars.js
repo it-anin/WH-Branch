@@ -557,8 +557,8 @@ export function resolveDashboardBranchBanner({
       mode: 'empty',
       prefix: '⏳ สถานะ',
       branchCode: null,
-      branchName: 'รออัปโหลดไฟล์ Picklist',
-      metaText: 'ไปที่แท็บรายการเบิกสินค้าเพื่ออัปโหลด Picklist',
+      branchName: 'รอรอบเบิก',
+      metaText: '',
       urgent: null,
     };
   }
