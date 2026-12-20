@@ -4,13 +4,16 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
+  ALL_CHIBI_PACK_SRCS,
   ALL_CHIBI_SHEET_SRCS,
   ALL_CHIBI_SLEEP_SRCS,
   ALL_CHIBI_SRCS,
   CHIBI_SPRITE_METRICS,
   DEFAULT_AVATAR_SRC,
+  DEFAULT_PACK_SRC,
   DEFAULT_SHEET_SRC,
   DEFAULT_SLEEP_SRC,
+  PACK_ANIM_DURATION_MS,
   PACKER_AVATARS,
   PACKER_COLORS,
   SIM_RUN_ID,
@@ -18,6 +21,7 @@ import {
   advanceSimulationState,
   computeChibiSpriteRect,
   computeOutsideZoneSlotOffset,
+  computeRapidPackResetT,
   computeWalkSpeed,
   computeWalkStepIntervalMs,
   createSimulationScenario,
@@ -28,6 +32,7 @@ import {
   isPackerComplete,
   isPackerSleeping,
   resolveNamePillLayout,
+  selectPackFrameIndex,
   selectSpriteFrameCoord,
   selectSpriteFrameSlot,
 } from '../src/packerAvatars.js';
@@ -36,12 +41,13 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(REPO_ROOT, 'public');
 
-test('all 6 current packers have distinct colors, titles, portrait, walk sheet and sleep paths', () => {
+test('all 6 current packers have distinct colors, titles, portrait, walk sheet, sleep and pack paths', () => {
   const codes = ['EMP-01', 'EMP-02', 'EMP-03', 'EMP-04', 'EMP-05', 'EMP-06'];
   const colors = new Set();
   const srcs = new Set();
   const sheets = new Set();
   const sleeps = new Set();
+  const packs = new Set();
 
   codes.forEach((code, idx) => {
     const avatar = getPackerAvatar(code, idx);
@@ -49,6 +55,7 @@ test('all 6 current packers have distinct colors, titles, portrait, walk sheet a
     assert.equal(avatar.src, `/characters/chibi/${code.toLowerCase()}.png`);
     assert.equal(avatar.sheetSrc, `/characters/chibi/sheets/${code.toLowerCase()}.png`);
     assert.equal(avatar.sleepSrc, `/characters/chibi/sleep/${code.toLowerCase()}.png`);
+    assert.equal(avatar.packSrc, `/characters/chibi/pack/${code.toLowerCase()}.png`);
     assert.match(avatar.color, /^#[0-9a-f]{6}$/i);
     assert.match(avatar.accentSoft, /^#[0-9a-f]{6}$/i);
     assert.ok(avatar.title.length > 0);
@@ -56,16 +63,18 @@ test('all 6 current packers have distinct colors, titles, portrait, walk sheet a
     srcs.add(avatar.src);
     sheets.add(avatar.sheetSrc);
     sleeps.add(avatar.sleepSrc);
+    packs.add(avatar.packSrc);
   });
 
   assert.equal(colors.size, 6, 'all 6 packers must have distinct colors');
   assert.equal(srcs.size, 6, 'all 6 packers must have distinct sprite paths');
   assert.equal(sheets.size, 6, 'all 6 packers must have distinct walk sheet paths');
   assert.equal(sleeps.size, 6, 'all 6 packers must have distinct sleep pose paths');
+  assert.equal(packs.size, 6, 'all 6 packers must have distinct pack-into-bag paths');
   assert.equal(Object.keys(PACKER_AVATARS).length, 6);
 });
 
-test('future packers (EMP-07+) gracefully fall back to apprentice portrait, walk sheet & sleep pose', () => {
+test('future packers (EMP-07+) gracefully fall back to apprentice portrait, walk sheet, sleep & pack pose', () => {
   const emp7 = getPackerAvatar('EMP-07', 6);
   const emp8 = getPackerAvatar('EMP-08', 7);
   const emp9 = getPackerAvatar('EMP-09', 8);
@@ -76,6 +85,7 @@ test('future packers (EMP-07+) gracefully fall back to apprentice portrait, walk
     assert.equal(avatar.src, DEFAULT_AVATAR_SRC);
     assert.equal(avatar.sheetSrc, DEFAULT_SHEET_SRC);
     assert.equal(avatar.sleepSrc, DEFAULT_SLEEP_SRC);
+    assert.equal(avatar.packSrc, DEFAULT_PACK_SRC);
     assert.match(avatar.color, /^#[0-9a-f]{6}$/i);
   });
 
@@ -237,10 +247,39 @@ test('all chibi portrait PNGs (256x256) and walk sprite sheets (768x256, 2048x25
     assert.equal(buf[25], 6, `${sleepSrc} must be RGBA (colorType 6)`);
   }
 
+  assert.equal(ALL_CHIBI_PACK_SRCS.length, 7);
+  for (const packSrc of ALL_CHIBI_PACK_SRCS) {
+    const filePath = path.join(PUBLIC_DIR, packSrc.replace(/^\/+/, ''));
+    assert.ok(fs.existsSync(filePath), `Missing pack-into-bag sheet asset: ${filePath}`);
+    const buf = fs.readFileSync(filePath);
+    assert.ok(buf.subarray(0, 8).equals(PNG_SIG), `Invalid PNG signature: ${packSrc}`);
+    assert.equal(buf.readUInt32BE(16), 1024, `${packSrc} width should be 1024 (4 frames)`);
+    assert.equal(buf.readUInt32BE(20), CHIBI_SPRITE_METRICS.canvasSize, `${packSrc} height should be 256`);
+    assert.equal(buf[25], 6, `${packSrc} must be RGBA (colorType 6)`);
+  }
+
   for (const legacyDir of ['emp-01', 'emp-02', 'emp-03', 'lack']) {
     const legacyPath = path.join(PUBLIC_DIR, 'characters', legacyDir);
     assert.equal(fs.existsSync(legacyPath), false, `Legacy pixel folder should be deleted: ${legacyDir}`);
   }
+});
+
+test('selectPackFrameIndex and computeRapidPackResetT drive F0->F3 pack sequence and F1->F3 rapid-scan loop', () => {
+  assert.ok(PACK_ANIM_DURATION_MS >= 450 && PACK_ANIM_DURATION_MS <= 700);
+  // packT counts down 1 -> 0 across 4 frames (F0 Hold -> F1 Open -> F2 Tuck -> F3 Pat & Smile)
+  assert.equal(selectPackFrameIndex(1.0), 0);
+  assert.equal(selectPackFrameIndex(0.80), 0);
+  assert.equal(selectPackFrameIndex(0.74), 1);
+  assert.equal(selectPackFrameIndex(0.55), 1);
+  assert.equal(selectPackFrameIndex(0.45), 2);
+  assert.equal(selectPackFrameIndex(0.26), 2);
+  assert.equal(selectPackFrameIndex(0.20), 3);
+  assert.equal(selectPackFrameIndex(0.01), 3);
+
+  // Fresh pack starts at F0 (1.0); rapid repeat while already packing restarts smoothly at F1 (0.74)
+  assert.equal(computeRapidPackResetT(0), 1);
+  assert.equal(computeRapidPackResetT(0.4), 0.74);
+  assert.equal(selectPackFrameIndex(computeRapidPackResetT(0.4)), 1);
 });
 
 test('isPackerSleeping enforces empty-picklist sleep, 3-min idle nap, and stays awake while walking/simulating/100% done', () => {

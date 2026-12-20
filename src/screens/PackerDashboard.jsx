@@ -1,16 +1,20 @@
 import { useRef, useEffect, useState } from 'react';
 import { effectivePicklistRunKey, picklistRunKeysOf } from '../units.js';
 import {
+  ALL_CHIBI_PACK_SRCS,
   ALL_CHIBI_SHEET_SRCS,
   ALL_CHIBI_SLEEP_SRCS,
   ALL_CHIBI_SRCS,
   CHIBI_SPRITE_METRICS,
   DEFAULT_AVATAR_SRC,
+  DEFAULT_PACK_SRC,
   DEFAULT_SHEET_SRC,
   DEFAULT_SLEEP_SRC,
+  PACK_ANIM_DURATION_MS,
   advanceSimulationState,
   computeChibiSpriteRect,
   computeOutsideZoneSlotOffset,
+  computeRapidPackResetT,
   computeWalkSpeed,
   computeWalkStepIntervalMs,
   createSimulationScenario,
@@ -21,6 +25,7 @@ import {
   isPackerComplete,
   isPackerSleeping,
   resolveNamePillLayout,
+  selectPackFrameIndex,
   selectSpriteFrameCoord,
 } from '../packerAvatars.js';
 
@@ -301,10 +306,11 @@ function drawShelfTop(ctx, z, r, active, marks) {
   ctx.stroke();
 }
 
-// ─── 2D Chibi Portrait + Walk Sprite Sheet + Sleep Pose Cache ───
+// ─── 2D Chibi Portrait + Walk Sprite Sheet + Sleep Pose + Pack-Into-Bag Cache ───
 const chibiImageCache = {};
 const chibiSheetCache = {};
 const chibiSleepCache = {};
+const chibiPackCache = {};
 if (typeof Image !== 'undefined') {
   ALL_CHIBI_SRCS.forEach((src) => {
     const img = new Image();
@@ -324,9 +330,16 @@ if (typeof Image !== 'undefined') {
     img.src = src;
     chibiSleepCache[src] = img;
   });
+  ALL_CHIBI_PACK_SRCS.forEach((src) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    chibiPackCache[src] = img;
+  });
 }
 
-function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc) {
+function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc, packSrc) {
+  const frameSize = CHIBI_SPRITE_METRICS.canvasSize;
   const rawPortrait = chibiImageCache[avatarSrc] || chibiImageCache[DEFAULT_AVATAR_SRC];
   const fallbackPortrait = chibiImageCache[DEFAULT_AVATAR_SRC];
   const portraitImg = (rawPortrait && rawPortrait.complete && rawPortrait.naturalWidth > 0)
@@ -339,14 +352,22 @@ function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc) {
     ? rawSleep
     : (fallbackSleep && fallbackSleep.complete && fallbackSleep.naturalWidth > 0 ? fallbackSleep : null);
 
+  const rawPack = chibiPackCache[packSrc] || chibiPackCache[DEFAULT_PACK_SRC];
+  const fallbackPack = chibiPackCache[DEFAULT_PACK_SRC];
+  const packImg = (rawPack && rawPack.complete && rawPack.naturalWidth >= frameSize && rawPack.naturalHeight >= frameSize)
+    ? rawPack
+    : (fallbackPack && fallbackPack.complete && fallbackPack.naturalWidth >= frameSize && fallbackPack.naturalHeight >= frameSize ? fallbackPack : null);
+  const packCols = packImg ? Math.max(1, Math.floor(packImg.naturalWidth / frameSize)) : 0;
+
   const sheet = chibiSheetCache[sheetSrc] || chibiSheetCache[DEFAULT_SHEET_SRC];
-  if (sheet && sheet.complete && sheet.naturalWidth >= CHIBI_SPRITE_METRICS.canvasSize && sheet.naturalHeight >= CHIBI_SPRITE_METRICS.canvasSize) {
-    const frameSize = CHIBI_SPRITE_METRICS.canvasSize;
+  if (sheet && sheet.complete && sheet.naturalWidth >= frameSize && sheet.naturalHeight >= frameSize) {
     const grid = inspectSpriteSheetGrid(sheet.naturalWidth, sheet.naturalHeight, frameSize);
     return {
       sheetImg: sheet,
       portraitImg,
       sleepImg,
+      packImg,
+      packCols,
       frameSize,
       ...grid,
     };
@@ -356,6 +377,8 @@ function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc) {
       sheetImg: portraitImg,
       portraitImg,
       sleepImg,
+      packImg,
+      packCols,
       frameSize: portraitImg.naturalWidth,
       cols: 1,
       rows: 1,
@@ -539,10 +562,11 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
   const x = ch.x;
   const y = ch.y;
   const walking = ch.wp && ch.wp.length > 0;
-  const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc);
+  const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc, ch.packSrc);
   const isSleeping = Boolean(ch.sleeping && !walking);
+  const isPacking = Boolean(!walking && !isSleeping && ch.packT > 0 && !reducedMotion);
 
-  // คำนวณความสูงเด้ง (เดิน + กระโดดหยิบของ + กระโดดดีใจครบ 100% + นั่งหลับ + สะดุ้งตื่น)
+  // คำนวณความสูงเด้ง (เดิน + เก็บใส่กระเป๋า + กระโดดดีใจครบ 100% + นั่งหลับ + สะดุ้งตื่น)
   let hop = 0;
   let tilt = 0;
   let sx = 1;
@@ -555,13 +579,6 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
       hop = Math.abs(Math.sin(p * Math.PI * 2)) * 12;
       sx = 1 - Math.sin(p * Math.PI * 2) * 0.05;
       sy = 1 + Math.sin(p * Math.PI * 2) * 0.06;
-    } else if (ch.pickHop > 0) {
-      // กระโดดหยิบของเบา ๆ ตอนถึงเชลฟ์
-      const p = 1 - ch.pickHop;
-      const arc = Math.sin(p * Math.PI);
-      hop = arc * 8.5;
-      sx = 1 - arc * 0.04;
-      sy = 1 + arc * 0.05;
     } else if (walking) {
       if (sprite?.isEightFrame) {
         // แผ่น 8 เฟรม AI วาดจังหวะขึ้น-ลงและเอียงตัวมาในภาพแล้ว → ปิดการเด้งซ้ำซ้อนบน Canvas
@@ -577,6 +594,14 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
         sx = 1 + squash;
         sy = 1 - squash;
       }
+    } else if (isPacking) {
+      // ท่าเก็บสินค้าใส่กระเป๋าสะพาย 4 เฟรม — ไม่กระโดด ใช้จังหวะย่อเก็บนุ่ม ๆ ตอนกดของลงกระเป๋า (F2)
+      const p = 1 - ch.packT;
+      const tuck = (p >= 0.45 && p <= 0.78) ? Math.sin(((p - 0.45) / 0.33) * Math.PI) : 0;
+      hop = 0;
+      tilt = 0;
+      sx = 1 + tuck * 0.036;
+      sy = 1 - tuck * 0.042;
     } else if (isSleeping) {
       // นั่งงีบหลับ: หายใจช้า ๆ ละมุน ไม่โยกแรง
       const sleepBreath = Math.sin(t * 0.0017 + ch.idlePhase);
@@ -633,6 +658,13 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
   if (sprite) {
     if (isSleeping && sprite.sleepImg) {
       ctx.drawImage(sprite.sleepImg, localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH);
+    } else if (isPacking && sprite.packImg && !(ch.cheerT > 0)) {
+      const packCol = selectPackFrameIndex(ch.packT, { cols: sprite.packCols });
+      ctx.drawImage(
+        sprite.packImg,
+        packCol * sprite.frameSize, 0, sprite.frameSize, sprite.frameSize,
+        localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH
+      );
     } else {
       const coord = selectSpriteFrameCoord({
         walking: walking && !reducedMotion,
@@ -943,9 +975,10 @@ function WarehouseScene({
     const add = Math.max(1, Number(delta) || 1);
     ch.popCount = (ch.pop > 0 ? (ch.popCount || 0) : 0) + add;
     ch.pop = 1;
-    ch.pickHop = 1;
+    ch.packT = computeRapidPackResetT(ch.packT);
     ch.walkingLabel = '';
-    spawnSparkles(ch.x, ch.y, ch.color, 6, false);
+    const bagOffsetX = ch.facing < 0 ? -7 : 7;
+    spawnSparkles(ch.x + bagOffsetX, ch.y + 8, ch.color, 6, false);
   };
 
   // Sync metadata/progress (ชื่อ สี สถานะครบ 100% ยอดงาน) เข้า charsRef แบบเรียลไทม์ + กระโดดดีใจตอนครบ 100%
@@ -965,6 +998,7 @@ function WarehouseScene({
         existing.avatarSrc = p.avatarSrc;
         existing.sheetSrc = p.sheetSrc;
         existing.sleepSrc = p.sleepSrc;
+        existing.packSrc = p.packSrc;
         existing.done = p.done;
         existing.pct = p.pct;
         existing.need = p.need;
@@ -978,7 +1012,7 @@ function WarehouseScene({
       const homePt = layoutRef.current.home[i] || { x: w / 2, y: layoutRef.current.mainAisleY, face: 1 };
       return {
         code: p.code, name: p.name, color: p.color,
-        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc,
+        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc, packSrc: p.packSrc,
         done: p.done, pct: p.pct, need: p.need,
         x: homePt.x, y: layoutRef.current.mainAisleY,
         facing: 1, turnPop: 0,
@@ -987,7 +1021,7 @@ function WarehouseScene({
         sleeping: isPackerSleeping({ hasCatalog, simActive, walking: false, done: p.done, need: p.need, lastActive: nowTs, now: nowTs }),
         zzzTimer: 260 + i * 240,
         wakeT: 0,
-        dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
+        dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, packT: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
         lastActive: nowTs, cur: 'home', wp: [],
       };
@@ -1015,7 +1049,7 @@ function WarehouseScene({
       ch.pendingPopCount = 0;
       ch.pop = 0;
       ch.popCount = 0;
-      ch.pickHop = 0;
+      ch.packT = 0;
       ch.cheerT = 0;
       ch.wakeT = 0;
       ch.walkingNorth = false;
@@ -1196,7 +1230,7 @@ function WarehouseScene({
     if (!charsRef.current) {
       const initialChars = packers.map((p, i) => ({
         code: p.code, name: p.name, color: p.color,
-        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc,
+        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc, packSrc: p.packSrc,
         done: p.done, pct: p.pct, need: p.need,
         x: nextLayout.home[i].x, y: nextLayout.mainAisleY,
         facing: 1, turnPop: 0,
@@ -1213,7 +1247,7 @@ function WarehouseScene({
         }),
         zzzTimer: 260 + i * 240,
         wakeT: 0,
-        dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
+        dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, packT: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
         lastActive: initNow, cur: 'home', wp: [],
       }));
@@ -1284,6 +1318,8 @@ function WarehouseScene({
           });
           ch.walkSpeed = computeWalkSpeed(pathLen);
           ch.wp = wp;
+          // มีเป้าหมายเชลฟ์ใหม่ → ตัดจบท่าเก็บของทันทีเพื่อรีบเดินไปเชลฟ์ถัดไป
+          ch.packT = 0;
         }
 
         if (ch.wp.length) {
@@ -1299,7 +1335,7 @@ function WarehouseScene({
               ch.walkCycleIdx = 0;
               ch.walkStepT = 0;
               if (dest.face) setFacing(ch, dest.face, true);
-              // ถึงเชลฟ์เป้าหมายแล้ว → กระโดดหยิบของ + เด้ง +N และประกายเวท
+              // ถึงเชลฟ์เป้าหมายแล้ว → ทำท่าเก็บสินค้าใส่กระเป๋าสะพาย 4 เฟรม + เด้ง +N และประกายเวท
               if (ch.pendingPopCount > 0) {
                 const amt = ch.pendingPopCount;
                 ch.pendingPopCount = 0;
@@ -1314,7 +1350,7 @@ function WarehouseScene({
             if (Math.abs(dx) > 2) setFacing(ch, dx > 0 ? 1 : -1, true);
             ch.walkingNorth = dy < 0 && Math.abs(dy) >= Math.abs(dx);
 
-            const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc);
+            const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc, ch.packSrc);
             const isEightFrame = Boolean(sprite?.isEightFrame);
             const cycleLen = sprite?.cycleLength || 4;
             const stepInterval = computeWalkStepIntervalMs(ch.walkSpeed || 160, isEightFrame);
@@ -1388,7 +1424,7 @@ function WarehouseScene({
           ch.pop = Math.max(0, ch.pop - dt / 1150);
           if (ch.pop === 0) ch.popCount = 0;
         }
-        if (ch.pickHop > 0) ch.pickHop = Math.max(0, ch.pickHop - dt / 340);
+        if (ch.packT > 0) ch.packT = Math.max(0, ch.packT - dt / PACK_ANIM_DURATION_MS);
         if (ch.cheerT > 0) ch.cheerT = Math.max(0, ch.cheerT - dt / 880);
       });
 
@@ -1590,6 +1626,7 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
       avatarSrc: avatar.src,
       sheetSrc: avatar.sheetSrc,
       sleepSrc: avatar.sleepSrc,
+      packSrc: avatar.packSrc,
       guildTitle: avatar.title,
       closedBoxes: myBoxes.length,
       skuCount: assigned.length,

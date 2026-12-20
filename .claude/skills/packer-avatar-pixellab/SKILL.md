@@ -20,7 +20,10 @@ public/characters/chibi/
 ├── sheets/         # Sprite Sheet ท่าเดิน (รองรับ 3 ขนาดอัตโนมัติ):
 │   ├── emp-01.png .. emp-06.png  # 2048×512 (8×2 front+back 16 เฟรม)
 │   └── apprentice.png            # 768×256 (3×1 puppet fallback)
-└── sleep/          # ท่านั่งหลับ (256×256 RGBA · สเกลหัวเท่าท่ายืน · topPad ≈ 45px, footPad = 10px)
+├── sleep/          # ท่านั่งหลับ (256×256 RGBA · สเกลหัวเท่าท่ายืน · topPad ≈ 45px, footPad = 10px)
+│   ├── emp-01.png .. emp-06.png
+│   └── apprentice.png
+└── pack/           # ท่าเก็บสินค้าใส่กระเป๋าสะพาย 4 เฟรม (1024×256 RGBA · F0 ถือกล่อง → F1 เปิดกระเป๋า → F2 หย่อนเก็บ → F3 ปิดกระเป๋ายิ้ม)
     ├── emp-01.png .. emp-06.png
     └── apprentice.png
 ```

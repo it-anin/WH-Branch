@@ -30,12 +30,14 @@ export const PACKER_SOFT_COLORS = [
 export const DEFAULT_AVATAR_SRC = '/characters/chibi/apprentice.png';
 export const DEFAULT_SHEET_SRC = '/characters/chibi/sheets/apprentice.png';
 export const DEFAULT_SLEEP_SRC = '/characters/chibi/sleep/apprentice.png';
+export const DEFAULT_PACK_SRC = '/characters/chibi/pack/apprentice.png';
 
 export const PACKER_AVATARS = {
   'EMP-01': {
     src: '/characters/chibi/emp-01.png',
     sheetSrc: '/characters/chibi/sheets/emp-01.png',
     sleepSrc: '/characters/chibi/sleep/emp-01.png',
+    packSrc: '/characters/chibi/pack/emp-01.png',
     color: '#e8692b',
     accentSoft: '#fde8da',
     title: 'นักปรุงยาอำพัน',
@@ -44,6 +46,7 @@ export const PACKER_AVATARS = {
     src: '/characters/chibi/emp-02.png',
     sheetSrc: '/characters/chibi/sheets/emp-02.png',
     sleepSrc: '/characters/chibi/sleep/emp-02.png',
+    packSrc: '/characters/chibi/pack/emp-02.png',
     color: '#2b6ce8',
     accentSoft: '#e0ebfd',
     title: 'นักจดคัมภีร์',
@@ -52,6 +55,7 @@ export const PACKER_AVATARS = {
     src: '/characters/chibi/emp-03.png',
     sheetSrc: '/characters/chibi/sheets/emp-03.png',
     sleepSrc: '/characters/chibi/sleep/emp-03.png',
+    packSrc: '/characters/chibi/pack/emp-03.png',
     color: '#4f8a3e',
     accentSoft: '#e2f1dd',
     title: 'นักสมุนไพร',
@@ -60,6 +64,7 @@ export const PACKER_AVATARS = {
     src: '/characters/chibi/emp-04.png',
     sheetSrc: '/characters/chibi/sheets/emp-04.png',
     sleepSrc: '/characters/chibi/sleep/emp-04.png',
+    packSrc: '/characters/chibi/pack/emp-04.png',
     color: '#c94a6a',
     accentSoft: '#fae2e8',
     title: 'ผู้ดูแลหีบสินค้า',
@@ -68,6 +73,7 @@ export const PACKER_AVATARS = {
     src: '/characters/chibi/emp-05.png',
     sheetSrc: '/characters/chibi/sheets/emp-05.png',
     sleepSrc: '/characters/chibi/sleep/emp-05.png',
+    packSrc: '/characters/chibi/pack/emp-05.png',
     color: '#7c52c7',
     accentSoft: '#ece4fa',
     title: 'จอมเวทสแกน',
@@ -76,6 +82,7 @@ export const PACKER_AVATARS = {
     src: '/characters/chibi/emp-06.png',
     sheetSrc: '/characters/chibi/sheets/emp-06.png',
     sleepSrc: '/characters/chibi/sleep/emp-06.png',
+    packSrc: '/characters/chibi/pack/emp-06.png',
     color: '#1b8a99',
     accentSoft: '#dcf1f4',
     title: 'นักสำรวจความเย็น',
@@ -92,6 +99,9 @@ export const CHIBI_SPRITE_METRICS = {
 
 // ระยะเวลาว่างก่อนงีบหลับ (3 นาที) เมื่อมี Picklist แต่ยังไม่มีการสแกน
 export const SLEEP_IDLE_MS = 180_000;
+
+// ระยะเวลาท่าเก็บของใส่กระเป๋าสะพาย 4 เฟรม (F0 ถือกล่อง → F1 เปิดกระเป๋า → F2 หย่อนเก็บ → F3 ปิดกระเป๋ายิ้ม)
+export const PACK_ANIM_DURATION_MS = 560;
 
 // 4-beat fallback sequence for 3-frame puppet sheets: STRIDE A → IDLE → STRIDE B → IDLE
 export const WALK_FRAME_SEQUENCE = [1, 0, 2, 0];
@@ -111,6 +121,11 @@ export const ALL_CHIBI_SLEEP_SRCS = [
   DEFAULT_SLEEP_SRC,
 ];
 
+export const ALL_CHIBI_PACK_SRCS = [
+  ...Object.values(PACKER_AVATARS).map((entry) => entry.packSrc),
+  DEFAULT_PACK_SRC,
+];
+
 export function getPackerAvatar(code, index = 0) {
   const safeIndex = Math.max(0, Number.isFinite(index) ? Math.floor(index) : 0);
   const entry = code ? PACKER_AVATARS[code] : null;
@@ -120,6 +135,7 @@ export function getPackerAvatar(code, index = 0) {
       src: entry.src,
       sheetSrc: entry.sheetSrc,
       sleepSrc: entry.sleepSrc,
+      packSrc: entry.packSrc,
       color: entry.color,
       accentSoft: entry.accentSoft,
       title: entry.title,
@@ -131,6 +147,7 @@ export function getPackerAvatar(code, index = 0) {
     src: DEFAULT_AVATAR_SRC,
     sheetSrc: DEFAULT_SHEET_SRC,
     sleepSrc: DEFAULT_SLEEP_SRC,
+    packSrc: DEFAULT_PACK_SRC,
     color: PACKER_COLORS[safeIndex % PACKER_COLORS.length],
     accentSoft: PACKER_SOFT_COLORS[safeIndex % PACKER_SOFT_COLORS.length],
     title: 'สมาชิกกิลด์ฝึกหัด',
@@ -140,6 +157,29 @@ export function getPackerAvatar(code, index = 0) {
 
 export function isPackerComplete(need, got) {
   return Number(need) > 0 && Number(got) >= Number(need);
+}
+
+/**
+ * เลือกดัชนีเฟรม (0..cols-1) ของท่าเก็บสินค้าใส่กระเป๋าจาก packT ที่นับถอยหลัง 1 → 0
+ * - F0 (0.00..0.25): ถือกล่องยา
+ * - F1 (0.25..0.50): เปิดฝากระเป๋าสะพายหย่อนของ
+ * - F2 (0.50..0.75): เก็บกล่องลงกระเป๋า
+ * - F3 (0.75..1.00): ปิดกระเป๋ายิ้มภูมิใจ
+ */
+export function selectPackFrameIndex(packT, { cols = 4 } = {}) {
+  const total = Math.max(1, Math.floor(Number(cols) || 4));
+  const clampedT = Math.max(0, Math.min(1, Number(packT) || 0));
+  const progress = 1 - clampedT;
+  return Math.min(total - 1, Math.max(0, Math.floor(progress * total)));
+}
+
+/**
+ * กำหนดค่า packT ใหม่เมื่อสแกนลงลัง:
+ * - เริ่มเก็บครั้งแรก (currentPackT <= 0) → 1.0 (เล่นครบ F0 → F1 → F2 → F3)
+ * - สแกนรัวซ้ำที่เชลฟ์เดิมขณะกำลังเก็บอยู่ (currentPackT > 0) → 0.74 (วนต่อจาก F1 เปิดกระเป๋าหย่อนของต่อเนื่อง)
+ */
+export function computeRapidPackResetT(currentPackT) {
+  return (Number(currentPackT) || 0) > 0 ? 0.74 : 1;
 }
 
 /**
