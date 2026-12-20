@@ -1,4 +1,5 @@
 import { useRef, useEffect, useState } from 'react';
+import { branchLabel } from '../branches.js';
 import { effectivePicklistRunKey, picklistRunKeysOf } from '../units.js';
 import {
   ALL_CHIBI_DESK_SRCS,
@@ -30,6 +31,7 @@ import {
   isPackerSleeping,
   resolveDashboardBranchBanner,
   resolveNamePillLayout,
+  scopeDashboardDataForBranch,
   selectDeskTypingFrame,
   selectPackFrameIndex,
   selectSpriteFrameCoord,
@@ -1485,8 +1487,8 @@ function WarehouseScene({
 
       chars.forEach((ch, i) => {
         const wantsDesk = shouldHeadToDesk(ch, t);
-        if (wantsDesk && ch.targetZone) {
-          // หมดรอบเบิกหรือว่างเกิน 3 นาที → ปิดไฮไลต์เชลฟ์เก่าแล้วเดินกลับมานั่งทำงานหน้าคอม
+        if ((!curHasCatalog || wantsDesk) && ch.targetZone) {
+          // หมดรอบเบิกหรือว่างเกิน 3 นาที → ปิดไฮไลต์เชลฟ์เก่าแล้วเดินกลับจุดพัก/โต๊ะคอม
           ch.targetZone = null;
           ch.targetShelf = null;
           ch.targetLevel = null;
@@ -1722,7 +1724,16 @@ const SIM_BTN_BASE = {
   transition: 'transform 0.1s ease, opacity 0.15s ease',
 };
 
-export default function PackerDashboard({ catalogByPacker, catalogMeta = null, boxes, itemsByBox, PACKERS, scanProgress = {} }) {
+export default function PackerDashboard({
+  catalogByPacker,
+  catalogMeta = null,
+  boxes,
+  itemsByBox,
+  PACKERS,
+  scanProgress = {},
+  branchCode = null,
+}) {
+  const isBranchView = Boolean(branchCode);
   const [simState, setSimState] = useState(null);
   const [simPaused, setSimPaused] = useState(false);
   const [simRunSeq, setSimRunSeq] = useState(0);
@@ -1730,19 +1741,29 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
   const [autoExitNotice, setAutoExitNotice] = useState('');
   const prevRealScanRef = useRef(scanProgress);
 
-  const simActive = Boolean(simState);
+  const simActive = !isBranchView && Boolean(simState);
+
+  // กรองข้อมูลขาด 100% เฉพาะรอบเบิกของสาขาตัวเองเมื่อล็อกอินด้วยรหัสสาขา (SRC/KKL/SSS)
+  const scoped = scopeDashboardDataForBranch({
+    branchCode,
+    catalogByPacker,
+    catalogMeta,
+    boxes,
+    itemsByBox,
+    scanProgress,
+  });
 
   // ปิดโหมดจำลองอัตโนมัติทันทีที่มีการสแกนจริงจาก PDA หน้างานเข้ามา (กันเผลอเปิดค้างทับงานจริง)
   useEffect(() => {
     const prev = prevRealScanRef.current;
     prevRealScanRef.current = scanProgress;
-    if (simState && hasNewLiveScan(prev, scanProgress)) {
+    if (simActive && hasNewLiveScan(prev, scanProgress)) {
       setSimState(null);
       setSimPaused(false);
       setSceneResetToken((n) => n + 1);
       setAutoExitNotice('พบการสแกนจริงจากหน้างาน — กลับสู่โหมดข้อมูลจริงอัตโนมัติแล้ว');
     }
-  }, [scanProgress, simState]);
+  }, [scanProgress, simActive]);
 
   useEffect(() => {
     if (!autoExitNotice) return undefined;
@@ -1771,6 +1792,7 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
   }, [simActive, simPaused, simState?.completed, simRunSeq]);
 
   const handleStartSim = () => {
+    if (isBranchView) return;
     setAutoExitNotice('');
     setSimPaused(false);
     setSimState(createSimulationScenario(PACKERS));
@@ -1784,6 +1806,7 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
   };
 
   const handleRestartSim = () => {
+    if (isBranchView) return;
     setSimPaused(false);
     setSimState(createSimulationScenario(PACKERS));
     setSimRunSeq((n) => n + 1);
@@ -1791,16 +1814,16 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
   };
 
   const handleStepSimNow = () => {
+    if (isBranchView) return;
     setSimState((prev) => (prev ? advanceSimulationState(prev, { burstPackers: 3 }) : prev));
   };
 
-  const effCatalogByPacker = simActive ? simState.catalogByPacker : catalogByPacker;
-  const effBoxes = simActive ? simState.boxes : boxes;
-  const effItemsByBox = simActive ? simState.itemsByBox : itemsByBox;
-  const effScanProgress = simActive ? simState.scanProgress : scanProgress;
+  const effCatalogByPacker = simActive ? simState.catalogByPacker : scoped.catalogByPacker;
+  const effBoxes = simActive ? simState.boxes : scoped.boxes;
+  const effItemsByBox = simActive ? simState.itemsByBox : scoped.itemsByBox;
+  const effScanProgress = simActive ? simState.scanProgress : scoped.scanProgress;
 
-  const realHasCatalog = Object.values(catalogByPacker || {}).some(items => items.length > 0);
-  const hasCatalog = simActive || realHasCatalog;
+  const hasCatalog = simActive || scoped.hasMatchingCatalog;
   const activeRunsByPacker = Object.fromEntries(PACKERS.map(p => [p.code, new Set(picklistRunKeysOf(effCatalogByPacker[p.code] || []))]));
 
   const packerStats = PACKERS.map((p, i) => {
@@ -1859,7 +1882,7 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
     return activeRuns && (effItemsByBox[box.id] || []).some(item => activeRuns.has(effectivePicklistRunKey(box, item)));
   }).length;
 
-  const simHeaderTrigger = !simActive ? (
+  const simHeaderTrigger = (!isBranchView && !simActive) ? (
     <button
       type="button"
       onClick={handleStartSim}
@@ -1994,7 +2017,7 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
   ) : null;
 
   const branchBanner = resolveDashboardBranchBanner({
-    catalogMeta,
+    catalogMeta: scoped.catalogMeta,
     catalogByPacker: effCatalogByPacker,
     simActive,
     totalNeed,
@@ -2162,24 +2185,30 @@ export default function PackerDashboard({ catalogByPacker, catalogMeta = null, b
 
       {!hasCatalog ? (
         <div style={{ textAlign: 'center', padding: '28px 0 36px', fontFamily: 'system-ui', fontSize: 16, color: 'var(--mute)' }}>
-          <div>ยังไม่มีข้อมูลใบเบิกสินค้า · กรุณานำเข้ารายการเบิกสินค้าและกด 🔀 สุ่มใหม่ก่อน</div>
-          <div style={{ marginTop: 14 }}>
-            <button
-              type="button"
-              onClick={handleStartSim}
-              style={{
-                ...SIM_BTN_BASE,
-                fontSize: 14,
-                padding: '8px 16px',
-                background: 'linear-gradient(180deg, #fffaf0 0%, #f8ebd2 100%)',
-                color: '#5c3b10',
-                border: '1.5px solid #b88424',
-                boxShadow: '2px 2px 0 rgba(139, 100, 34, 0.25)',
-              }}
-            >
-              🧪 กดปลุกและทดลองจำลองการเดิน
-            </button>
+          <div>
+            {isBranchView
+              ? `ยังไม่มีรอบเบิกของ${branchLabel(branchCode)} (${branchCode}) ในขณะนี้`
+              : 'ยังไม่มีข้อมูลใบเบิกสินค้า · กรุณานำเข้ารายการเบิกสินค้าและกด 🔀 สุ่มใหม่ก่อน'}
           </div>
+          {!isBranchView && (
+            <div style={{ marginTop: 14 }}>
+              <button
+                type="button"
+                onClick={handleStartSim}
+                style={{
+                  ...SIM_BTN_BASE,
+                  fontSize: 14,
+                  padding: '8px 16px',
+                  background: 'linear-gradient(180deg, #fffaf0 0%, #f8ebd2 100%)',
+                  color: '#5c3b10',
+                  border: '1.5px solid #b88424',
+                  boxShadow: '2px 2px 0 rgba(139, 100, 34, 0.25)',
+                }}
+              >
+                🧪 กดปลุกและทดลองจำลองการเดิน
+              </button>
+            </div>
+          )}
         </div>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 16 }}>

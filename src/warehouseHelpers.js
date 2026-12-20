@@ -2,12 +2,41 @@ import { lookupFactor, picklistRunKey, zoneOfItem } from './units.js';
 
 export const HISTORY_RETENTION_DAYS = 30;
 
-export function shouldSubscribeToProgress({ isAndroid = false, role = null, tab = null } = {}) {
-  return !isAndroid && role === 'warehouse' && (tab === 'flow' || tab === 'list');
+export function shouldSubscribeToProgress({
+  isAndroid = false,
+  role = null,
+  tab = null,
+  hasMatchingBranchCatalog = false,
+} = {}) {
+  if (isAndroid) return false;
+  if (role === 'warehouse') return tab === 'flow' || tab === 'list';
+  if (role === 'branch') return tab === 'flow' && Boolean(hasMatchingBranchCatalog);
+  return false;
 }
 
 export function shouldSubscribeToHistory({ isAndroid = false, role = null, tab = null } = {}) {
   return !isAndroid && role === 'warehouse' && tab === 'list';
+}
+
+/**
+ * ดึงรหัสสาขาจากชื่อไฟล์ Picklist ทั้งแบบปกติและเบิกด่วน:
+ * - เบิกด่วน (รูปแบบหลัก): Picklist_เบิกด่วน_SRC, Picklist-เบิกด่วน-KKL, Picklist เบิกด่วน SSS → 'SRC' / 'KKL' / 'SSS'
+ * - ปกติ หรือเบิกด่วนรูปแบบเดิม: Picklist_SRC, Picklist_KKL_เบิกด่วน → 'SRC' / 'KKL'
+ * รหัสสาขาต้องขึ้นต้นด้วยตัวอักษรภาษาอังกฤษ เพื่อไม่ให้จับตัวเลขวันที่ (เช่น 20261220) เป็นรหัสสาขา
+ */
+export function extractPicklistBranch(filename) {
+  const base = String(filename ?? '')
+    .trim()
+    .replace(/\.(csv|xlsx|xls)$/i, '');
+  if (!base) return null;
+
+  const afterUrgent = base.match(/picklist[\s_-]*เบิกด่วน[\s_-]+([A-Za-z][A-Za-z0-9]*)/i);
+  if (afterUrgent) return afterUrgent[1].toUpperCase();
+
+  const afterPicklist = base.match(/picklist[\s_-]+([A-Za-z][A-Za-z0-9]*)/i);
+  if (afterPicklist) return afterPicklist[1].toUpperCase();
+
+  return null;
 }
 
 export const RECEIVE_PROBLEM_TYPE_OPTIONS = [

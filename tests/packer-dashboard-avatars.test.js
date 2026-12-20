@@ -31,6 +31,7 @@ import {
   computeWalkStepIntervalMs,
   createSimulationScenario,
   getPackerAvatar,
+  hasActivePicklistForBranch,
   hasNewLiveScan,
   inspectSpriteSheetGrid,
   isFootstepContactBeat,
@@ -39,6 +40,7 @@ import {
   isPackerSleeping,
   resolveDashboardBranchBanner,
   resolveNamePillLayout,
+  scopeDashboardDataForBranch,
   selectDeskTypingFrame,
   selectPackFrameIndex,
   selectSpriteFrameCoord,
@@ -553,4 +555,145 @@ test('computeMainAisleHomeSlots spaces non-desk sleepers cleanly around Gift D-E
   for (let i = 1; i < otherSlots.length; i++) {
     assert.ok(otherSlots[i] - otherSlots[i - 1] >= 80, `adjacent sleepers too close: ${otherSlots[i - 1]} and ${otherSlots[i]}`);
   }
+});
+
+test('hasActivePicklistForBranch and scopeDashboardDataForBranch strictly isolate SRC, KKL, SSS across normal and Picklist_เบิกด่วน_XXX runs', () => {
+  const normalRun = 'normal:100';
+  const urgentRun = 'urgent:200';
+
+  // Scenario: Warehouse is packing Picklist_KKL (normal) + Picklist_เบิกด่วน_SRC (urgent) simultaneously
+  const catalogByPacker = {
+    'EMP-01': [{ sku: 'K-1', location: 'B22', qty: 4, picklistRunId: normalRun }],
+    'EMP-02': [{ sku: 'K-2', location: 'D41', qty: 6, picklistRunId: normalRun }],
+    'EMP-06': [{ sku: 'S-URG-1', location: 'A11', qty: 3, urgent: true, branch: 'SRC', picklistRunId: urgentRun }],
+  };
+  const catalogMeta = {
+    branch: 'KKL',
+    fileName: 'Picklist_KKL',
+    fileDate: '20/12/2026',
+    picklistRunId: normalRun,
+    urgent: {
+      branch: 'SRC',
+      fileName: 'Picklist_เบิกด่วน_SRC',
+      fileDate: '20/12/2026',
+      picklistRunId: urgentRun,
+    },
+  };
+  const boxes = [
+    { id: 'BX-KKL-1', status: 'closed', branch: 'KKL', packer: { code: 'EMP-01' }, picklistRunId: normalRun },
+    { id: 'BX-KKL-OPEN', status: 'open', branch: 'KKL', packer: { code: 'EMP-02' }, picklistRunId: normalRun },
+    { id: 'BX-SRC-OPEN', status: 'open', branch: 'SRC', packer: { code: 'EMP-06' }, picklistRunId: urgentRun },
+  ];
+  const itemsByBox = {
+    'BX-KKL-1': [{ sku: 'K-1', qty: 4, picklistRunId: normalRun }],
+  };
+  const scanProgress = {
+    'BX-KKL-OPEN': [{ sku: 'K-2', got: 2, need: 6, picklistRunId: normalRun }],
+    'BX-SRC-OPEN': [{ sku: 'S-URG-1', got: 1, need: 3, picklistRunId: urgentRun }],
+  };
+
+  // Quota gate helper: KKL and SRC have active items; SSS has none (0 progress reads!)
+  assert.equal(hasActivePicklistForBranch({ branchCode: 'KKL', catalogByPacker, catalogMeta }), true);
+  assert.equal(hasActivePicklistForBranch({ branchCode: 'SRC', catalogByPacker, catalogMeta }), true);
+  assert.equal(hasActivePicklistForBranch({ branchCode: 'SSS', catalogByPacker, catalogMeta }), false);
+
+  // 1) SRC view: sees ONLY Picklist_เบิกด่วน_SRC, ZERO KKL items/boxes/progress
+  const srcView = scopeDashboardDataForBranch({ branchCode: 'SRC', catalogByPacker, catalogMeta, boxes, itemsByBox, scanProgress });
+  assert.equal(srcView.hasMatchingCatalog, true);
+  assert.equal(srcView.catalogByPacker['EMP-01'].length, 0);
+  assert.equal(srcView.catalogByPacker['EMP-02'].length, 0);
+  assert.equal(srcView.catalogByPacker['EMP-06'].length, 1);
+  assert.deepEqual(srcView.boxes.map((b) => b.id), ['BX-SRC-OPEN']);
+  assert.deepEqual(Object.keys(srcView.itemsByBox), []);
+  assert.deepEqual(Object.keys(srcView.scanProgress), ['BX-SRC-OPEN']);
+  const srcBanner = resolveDashboardBranchBanner({
+    catalogMeta: srcView.catalogMeta,
+    catalogByPacker: srcView.catalogByPacker,
+    totalNeed: 3,
+    totalGot: 1,
+  });
+  assert.equal(srcBanner.mode, 'urgent_only');
+  assert.equal(srcBanner.branchCode, 'SRC');
+  assert.equal(srcBanner.branchName, 'สาขาชากค้อ');
+  assert.equal(srcBanner.metaText, 'Picklist_เบิกด่วน_SRC · 20/12/2026');
+  assert.equal(srcBanner.urgent, null);
+
+  // 2) KKL view: sees ONLY Picklist_KKL normal, ZERO SRC urgent items/boxes/progress/badge
+  const kklView = scopeDashboardDataForBranch({ branchCode: 'KKL', catalogByPacker, catalogMeta, boxes, itemsByBox, scanProgress });
+  assert.equal(kklView.hasMatchingCatalog, true);
+  assert.equal(kklView.catalogByPacker['EMP-01'].length, 1);
+  assert.equal(kklView.catalogByPacker['EMP-02'].length, 1);
+  assert.equal(kklView.catalogByPacker['EMP-06'].length, 0);
+  assert.deepEqual(kklView.boxes.map((b) => b.id), ['BX-KKL-1', 'BX-KKL-OPEN']);
+  assert.deepEqual(Object.keys(kklView.itemsByBox), ['BX-KKL-1']);
+  assert.deepEqual(Object.keys(kklView.scanProgress), ['BX-KKL-OPEN']);
+  const kklBanner = resolveDashboardBranchBanner({
+    catalogMeta: kklView.catalogMeta,
+    catalogByPacker: kklView.catalogByPacker,
+    totalNeed: 10,
+    totalGot: 6,
+  });
+  assert.equal(kklBanner.mode, 'normal');
+  assert.equal(kklBanner.branchCode, 'KKL');
+  assert.equal(kklBanner.urgent, null);
+
+  // 3) SSS view: 100% isolated empty state (รอรอบเบิก)
+  const sssView = scopeDashboardDataForBranch({ branchCode: 'SSS', catalogByPacker, catalogMeta, boxes, itemsByBox, scanProgress });
+  assert.equal(sssView.hasMatchingCatalog, false);
+  assert.equal(sssView.catalogMeta, null);
+  assert.deepEqual(sssView.boxes, []);
+  assert.deepEqual(sssView.itemsByBox, {});
+  assert.deepEqual(sssView.scanProgress, {});
+  const sssBanner = resolveDashboardBranchBanner({
+    catalogMeta: sssView.catalogMeta,
+    catalogByPacker: sssView.catalogByPacker,
+    totalNeed: 0,
+    totalGot: 0,
+  });
+  assert.equal(sssBanner.mode, 'empty');
+  assert.equal(sssBanner.branchName, 'รอรอบเบิก');
+
+  // 4) Warehouse view (branchCode: null): sees EVERYTHING unchanged
+  const whView = scopeDashboardDataForBranch({ branchCode: null, catalogByPacker, catalogMeta, boxes, itemsByBox, scanProgress });
+  assert.equal(whView.hasMatchingCatalog, true);
+  assert.equal(whView.boxes.length, 3);
+  const whBanner = resolveDashboardBranchBanner({
+    catalogMeta: whView.catalogMeta,
+    catalogByPacker: whView.catalogByPacker,
+    totalNeed: 13,
+    totalGot: 7,
+  });
+  assert.equal(whBanner.branchCode, 'KKL');
+  assert.equal(whBanner.urgent?.code, 'SRC');
+
+  // 5) Same branch has BOTH normal Picklist_SRC and urgent Picklist_เบิกด่วน_SRC
+  const sameBranchMeta = {
+    branch: 'SRC',
+    fileName: 'Picklist_SRC',
+    fileDate: '20/12/2026',
+    picklistRunId: normalRun,
+    urgent: {
+      branch: 'SRC',
+      fileName: 'Picklist_เบิกด่วน_SRC',
+      fileDate: '20/12/2026',
+      picklistRunId: urgentRun,
+    },
+  };
+  const srcBoth = scopeDashboardDataForBranch({
+    branchCode: 'SRC',
+    catalogByPacker,
+    catalogMeta: sameBranchMeta,
+    boxes,
+    itemsByBox,
+    scanProgress,
+  });
+  const srcBothBanner = resolveDashboardBranchBanner({
+    catalogMeta: srcBoth.catalogMeta,
+    catalogByPacker: srcBoth.catalogByPacker,
+    totalNeed: 13,
+    totalGot: 1,
+  });
+  assert.equal(srcBothBanner.mode, 'normal');
+  assert.equal(srcBothBanner.branchCode, 'SRC');
+  assert.equal(srcBothBanner.urgent?.code, 'SRC');
 });

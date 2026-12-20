@@ -8,6 +8,7 @@ import {
   buildReceiveDifferences,
   buildTopLevelFieldPatch,
   computeCatalogByPacker,
+  extractPicklistBranch,
   findIncompletePackTarget,
   normalizeExclusiveZoneAssignments,
   shouldSubscribeToHistory,
@@ -73,12 +74,35 @@ test('Firestore banner tones map critical errors to red and warnings to orange',
   assert.equal(FIRESTORE_ALERT_COLORS.warn.border, '#c66a00');
 });
 
-test('progress listener runs only on warehouse Dashboard and Picklist tabs', () => {
+test('progress listener runs only on warehouse Dashboard/Picklist and matching branch Dashboard tabs', () => {
   assert.equal(shouldSubscribeToProgress({ role: 'warehouse', tab: 'flow' }), true);
   assert.equal(shouldSubscribeToProgress({ role: 'warehouse', tab: 'list' }), true);
   assert.equal(shouldSubscribeToProgress({ role: 'warehouse', tab: 'scan' }), false);
   assert.equal(shouldSubscribeToProgress({ role: 'branch', tab: 'list' }), false);
   assert.equal(shouldSubscribeToProgress({ isAndroid: true, role: 'warehouse', tab: 'flow' }), false);
+  // Branch quota guard: subscribe ONLY on Desktop Dashboard tab when that branch has an active Picklist
+  assert.equal(shouldSubscribeToProgress({ role: 'branch', tab: 'receive', hasMatchingBranchCatalog: true }), false);
+  assert.equal(shouldSubscribeToProgress({ role: 'branch', tab: 'flow', hasMatchingBranchCatalog: false }), false);
+  assert.equal(shouldSubscribeToProgress({ role: 'branch', tab: 'flow', hasMatchingBranchCatalog: true }), true);
+  assert.equal(shouldSubscribeToProgress({ isAndroid: true, role: 'branch', tab: 'flow', hasMatchingBranchCatalog: true }), false);
+});
+
+test('extractPicklistBranch parses Picklist_XXX, Picklist_เบิกด่วน_XXX, and legacy Picklist_XXX_เบิกด่วน while rejecting missing/date-only tokens', () => {
+  assert.equal(extractPicklistBranch('Picklist_SRC.xlsx'), 'SRC');
+  assert.equal(extractPicklistBranch('Picklist-kkl.csv'), 'KKL');
+  assert.equal(extractPicklistBranch('Picklist_SSS_20261220.xls'), 'SSS');
+  assert.equal(extractPicklistBranch('Picklist_เบิกด่วน_SRC.xlsx'), 'SRC');
+  assert.equal(extractPicklistBranch('Picklist-เบิกด่วน-kkl.csv'), 'KKL');
+  assert.equal(extractPicklistBranch('Picklist เบิกด่วน SSS.xlsx'), 'SSS');
+  assert.equal(extractPicklistBranch('Picklist_เบิกด่วน_SRC_20261220.xlsx'), 'SRC');
+  assert.equal(extractPicklistBranch('Picklist_เบิกด่วน_BKK.xlsx'), 'BKK');
+  assert.equal(extractPicklistBranch('Picklist_SRC_เบิกด่วน.xlsx'), 'SRC');
+  assert.equal(extractPicklistBranch('Picklist_KKL_เบิกด่วน_19072026.xlsx'), 'KKL');
+  assert.equal(extractPicklistBranch('Picklist_เบิกด่วน.xlsx'), null);
+  assert.equal(extractPicklistBranch('Picklist_เบิกด่วน_20261220.xlsx'), null);
+  assert.equal(extractPicklistBranch('Picklist_20261220.xlsx'), null);
+  assert.equal(extractPicklistBranch('Picklist.xlsx'), null);
+  assert.equal(extractPicklistBranch(''), null);
 });
 
 test('history listener runs only on the warehouse Picklist tab', () => {

@@ -1,7 +1,7 @@
 import { useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { isUrgentItem } from '../units.js';
-import { validatePicklistLocationGuard } from '../warehouseHelpers.js';
+import { extractPicklistBranch, validatePicklistLocationGuard } from '../warehouseHelpers.js';
 
 const TEMPLATE_CSV = [
   'ColA,ColB,ColC,ColD,ColE,ColF,ColG',
@@ -83,11 +83,6 @@ function parseWorkbook(input, type) {
   return rowsToItems(rows);
 }
 
-function extractBranch(filename) {
-  const m = filename.match(/picklist[_-]([A-Za-z0-9]+)/i);
-  return m ? m[1].toUpperCase() : null;
-}
-
 export default function ImportCatalog({ catalog, meta, onImport, locked = false, lockedHint = '' }) {
   const fileRef = useRef(null);
   const urgentRef = useRef(null);
@@ -148,7 +143,7 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
         );
         return;
       }
-      const b = extractBranch(file.name);
+      const b = extractPicklistBranch(file.name);
       // ชื่อไฟล์ไม่มีรหัสสาขา → ลังที่เปิดหลังจากนี้จะได้ branch: null (createNewBox อ่านจาก catalogMeta.branch)
       // ซึ่ง "สาขาสแกนรับไม่ได้เลย" (BranchReceive กรอง b.branch === branch ตรงๆ ตั้งแต่ 2a23385)
       // และ box.branch แก้ย้อนหลังไม่ได้ ต้องปิดลังทิ้งเปิดใหม่ → เตือนก่อนสาย ตอนที่ยังกดยกเลิกได้
@@ -194,22 +189,23 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
   // → urgent=true → zoneOfItem จัดเข้า NOLOC_ZONE เสมอโดยไม่อ่าน Col G → เห็นเฉพาะคนที่ tick โซน 📌เบิกด่วน
   function handleUrgentFile(e) {
     readItems(e, async (items, file) => {
-      const b = extractBranch(file.name);
-      // ไม่มีรหัสสาขา = item.branch เป็น null → flow แพ็คจะ block ตอนสแกนเพื่อไม่ให้ fallback
-      // ไปสาขาของ Picklist ปกติแบบเงียบ ๆ แต่ยังเตือนตั้งแต่อัปโหลดเพื่อให้แก้ชื่อไฟล์ก่อนเริ่มงาน
+      const b = extractPicklistBranch(file.name);
+      // บล็อกทันทีถ้าไม่มีรหัสสาขาในชื่อไฟล์ — เพื่อไม่ให้เบิกด่วนหลุดไปสาขาอื่นและให้ Dashboard สาขาแยกแสดงผลได้แม่นยำ
       if (!b) {
-        const ok = window.confirm(
-          `⚠ ชื่อไฟล์ไม่มีรหัสสาขา\n\n` +
-          `"${file.name}" ไม่เข้าแพทเทิร์น Picklist_XXX_เบิกด่วน (เช่น Picklist_KKL_เบิกด่วน)\n` +
-          `รหัสสาขาต้องอยู่ "ก่อน" คำว่าเบิกด่วน\n\n` +
-          `ลังเบิกด่วนจะได้สาขาของ Picklist ปกติแทน — สาขาปลายทางจริงจะรับไม่ได้\n` +
-          `แก้ย้อนหลังไม่ได้ ต้องเปิดลังใหม่\n\n` +
-          `ยืนยันจะอัปโหลดต่อหรือไม่?`
+        window.alert(
+          `⛔ อัปโหลด Picklist เบิกด่วนไม่ได้ — ไม่พบรหัสสาขาในชื่อไฟล์\n\n` +
+          `"${file.name}"\n\n` +
+          `กรุณาตั้งชื่อไฟล์ให้ระบุรหัสสาขา เช่น:\n` +
+          `• Picklist_เบิกด่วน_SRC\n` +
+          `• Picklist_เบิกด่วน_KKL\n` +
+          `• Picklist_เบิกด่วน_SSS\n` +
+          `(หรือรูปแบบเดิม Picklist_SRC_เบิกด่วน)\n\n` +
+          `เพื่อให้สาขาปลายทางเห็นรอบเบิกด่วนและสแกนรับลังได้ถูกต้อง`
         );
-        if (!ok) return;
+        return;
       }
       const ok = window.confirm(
-        `📌 Picklist เบิกด่วน — ${items.length} รายการ (สาขา ${b || 'ไม่ระบุ'})\n\n` +
+        `📌 Picklist เบิกด่วน — ${items.length} รายการ (สาขา ${b})\n\n` +
         (urgentCount > 0
           ? `จะ "แทนที่" รายการเบิกด่วนเดิมทั้งหมด (${urgentCount} รายการ) ทุกสาขา\n`
           : `จะเพิ่มเป็นรายการเบิกด่วนชุดใหม่\n`) +

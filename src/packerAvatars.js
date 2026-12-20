@@ -5,6 +5,12 @@
 //   - 2048×256 (8 cols × 1 row): 8-frame front walk sheet [0..7] → เล่น 12–16 FPS
 //   - 2048×512 (8 cols × 2 rows): 2-direction 8-frame sheet (row 0 = front 0..7, row 1 = back 0..7)
 import { branchLabel } from './branches.js';
+import {
+  effectivePicklistRunKey,
+  isUrgentItem,
+  packItemBranch,
+  picklistRunKeysOf,
+} from './units.js';
 
 export const PACKER_COLORS = [
   '#e8692b', // EMP-01 มุก — Amber Orange
@@ -695,7 +701,7 @@ export function resolveDashboardBranchBanner({
     const urgentCode = String(
       urgentMeta?.branch || (urgentItemBranches.length === 1 ? urgentItemBranches[0] : '')
     ).trim().toUpperCase() || null;
-    const urgentFile = urgentMeta?.fileName || (urgentCode ? `Picklist_${urgentCode}_เบิกด่วน` : 'Picklist_เบิกด่วน');
+    const urgentFile = urgentMeta?.fileName || (urgentCode ? `Picklist_เบิกด่วน_${urgentCode}` : 'Picklist_เบิกด่วน');
     urgentInfo = {
       code: urgentCode,
       name: urgentCode ? branchLabel(urgentCode) : 'ไม่ระบุรหัสสาขา',
@@ -728,5 +734,135 @@ export function resolveDashboardBranchBanner({
     branchName: normalName,
     metaText: [normalFile, normalDate].filter(Boolean).join(' · '),
     urgent: urgentInfo,
+  };
+}
+
+const normalizeBranch = (code) => String(code ?? '').trim().toUpperCase();
+
+/**
+ * ตรวจว่าใน Picklist ปัจจุบัน (ทั้งปกติและเบิกด่วน) มีรายการของสาขาที่ระบุหรือไม่
+ * ใช้ทั้งคุมการแสดงผล Dashboard สาขา และคุมโควตา Firestore progress listener (0 reads เมื่อคลังทำสาขาอื่น)
+ */
+export function hasActivePicklistForBranch({
+  branchCode = null,
+  catalogByPacker = {},
+  catalogMeta = null,
+} = {}) {
+  const target = normalizeBranch(branchCode);
+  if (!target) return false;
+  const normalMetaBranch = normalizeBranch(catalogMeta?.branch) || null;
+  for (const items of Object.values(catalogByPacker || {})) {
+    for (const item of items || []) {
+      if (packItemBranch(item, normalMetaBranch) === target) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * กรองข้อมูลทั้งหมดของหน้า Dashboard ให้เหลือเฉพาะรอบเบิกของสาขานั้น ๆ แบบแยกขาด 100%:
+ * - ถ้า branchCode เป็น null (ฝั่งคลัง WAREHOUSE) → คืนข้อมูลทั้งหมดตามเดิม
+ * - ถ้าเป็นรหัสสาขา (SRC/KKL/SSS):
+ *   · คงเฉพาะรายการใน catalogByPacker ที่ packItemBranch(item, meta.branch) === branchCode
+ *   · แยก metadata ปกติ / เบิกด่วน เฉพาะส่วนที่ตรงสาขา (เช่น มี Picklist_KKL + Picklist_เบิกด่วน_SRC → SRC เห็นเฉพาะเบิกด่วน SRC)
+ *   · กรอง boxes / itemsByBox / scanProgress เฉพาะลังและ run ของสาขาตัวเองเท่านั้น ไม่ให้ยอดหรือการเดินของสาขาอื่นหลุดเข้ามา
+ */
+export function scopeDashboardDataForBranch({
+  branchCode = null,
+  catalogByPacker = {},
+  catalogMeta = null,
+  boxes = [],
+  itemsByBox = {},
+  scanProgress = {},
+} = {}) {
+  const target = normalizeBranch(branchCode);
+  if (!target) {
+    const hasCatalog = Object.values(catalogByPacker || {}).some((items) => (items || []).length > 0);
+    return {
+      catalogByPacker: catalogByPacker || {},
+      catalogMeta: catalogMeta || null,
+      boxes: boxes || [],
+      itemsByBox: itemsByBox || {},
+      scanProgress: scanProgress || {},
+      hasMatchingCatalog: hasCatalog,
+    };
+  }
+
+  const normalMetaBranch = normalizeBranch(catalogMeta?.branch) || null;
+  const urgentMetaBranch = normalizeBranch(catalogMeta?.urgent?.branch) || null;
+
+  const scopedCatalogByPacker = {};
+  const matchedItems = [];
+  for (const [packerCode, items] of Object.entries(catalogByPacker || {})) {
+    const kept = (items || []).filter((item) => packItemBranch(item, normalMetaBranch) === target);
+    scopedCatalogByPacker[packerCode] = kept;
+    if (kept.length > 0) matchedItems.push(...kept);
+  }
+
+  const hasMatchingCatalog = matchedItems.length > 0;
+  if (!hasMatchingCatalog) {
+    return {
+      catalogByPacker: {},
+      catalogMeta: null,
+      boxes: [],
+      itemsByBox: {},
+      scanProgress: {},
+      hasMatchingCatalog: false,
+    };
+  }
+
+  const hasNormalMatch = matchedItems.some((item) => !isUrgentItem(item));
+  const hasUrgentMatch = matchedItems.some((item) => isUrgentItem(item));
+  const urgentMeta = hasUrgentMatch
+    ? (urgentMetaBranch === target
+        ? catalogMeta.urgent
+        : { branch: target, fileName: `Picklist_เบิกด่วน_${target}` })
+    : null;
+
+  let scopedCatalogMeta = null;
+  if (hasNormalMatch) {
+    scopedCatalogMeta = {
+      ...(catalogMeta || {}),
+      branch: normalMetaBranch || target,
+      urgent: urgentMeta,
+    };
+  } else if (urgentMeta) {
+    scopedCatalogMeta = { urgent: urgentMeta };
+  }
+
+  const allowedRunKeys = new Set(picklistRunKeysOf(matchedItems));
+  const scopedBoxes = [];
+  const scopedItemsByBox = {};
+  const scopedScanProgress = {};
+
+  for (const box of boxes || []) {
+    if (!box || !box.id) continue;
+    const boxBranch = normalizeBranch(box.branch);
+    if (boxBranch && boxBranch !== target) continue;
+
+    const rawItems = itemsByBox?.[box.id] || [];
+    const filteredItems = rawItems.filter((item) => allowedRunKeys.has(effectivePicklistRunKey(box, item)));
+
+    const rawProgress = scanProgress?.[box.id] || [];
+    const filteredProgress = rawProgress.filter((item) => allowedRunKeys.has(effectivePicklistRunKey(box, item)));
+
+    const boxRunMatches = Boolean(
+      box.picklistRunId && allowedRunKeys.has(effectivePicklistRunKey(box, null))
+    );
+
+    if (boxBranch === target || filteredItems.length > 0 || filteredProgress.length > 0 || boxRunMatches) {
+      scopedBoxes.push(box);
+      if (filteredItems.length > 0) scopedItemsByBox[box.id] = filteredItems;
+      if (filteredProgress.length > 0) scopedScanProgress[box.id] = filteredProgress;
+    }
+  }
+
+  return {
+    catalogByPacker: scopedCatalogByPacker,
+    catalogMeta: scopedCatalogMeta,
+    boxes: scopedBoxes,
+    itemsByBox: scopedItemsByBox,
+    scanProgress: scopedScanProgress,
+    hasMatchingCatalog: true,
   };
 }

@@ -54,7 +54,8 @@ import ProductQrPage from './screens/ProductQrPage.jsx';
 import PackerDashboard from './screens/PackerDashboard.jsx';
 import AndroidApp from './screens/AndroidApp.jsx';
 import Login from './screens/Login.jsx';
-import { resolveProfile } from './branches.js';
+import { branchLabel, resolveProfile } from './branches.js';
+import { hasActivePicklistForBranch } from './packerAvatars.js';
 import Toast from './components/Toast.jsx';
 import FirestoreStatusBanner from './components/FirestoreStatusBanner.jsx';
 import ImportCatalog from './components/ImportCatalog.jsx';
@@ -84,10 +85,10 @@ const PACKERS = [
   { code: 'EMP-06', name: 'อาย' },
 ];
 
-// tab ที่แต่ละ role เห็นบน Desktop (A1 login) — warehouse = งานคลัง, branch = รับสินค้าเท่านั้น (ปรับที่นี่จุดเดียว)
+// tab ที่แต่ละ role เห็นบน Desktop (A1 login) — warehouse = งานคลัง, branch = รับสินค้า (หน้าแรก) + Dashboard เฉพาะสาขาตัวเอง
 const ROLE_TABS = {
   warehouse: ['flow', 'list', 'scan', 'closed', 'qr'],
-  branch: ['receive'],
+  branch: ['receive', 'flow'],
 };
 
 // ประมาณขนาด Firestore doc จาก JSON (ใกล้เคียงพอ) — guard ก่อนเขียน config/catalog + catalogByPacker
@@ -114,12 +115,23 @@ const NAMEMAP_CHUNK_BUDGET = 700_000;
 const isAndroidMode = new URLSearchParams(window.location.search).get('android') === '1';
 
 export default function App() {
-  const [tab, setTab] = useState(() => localStorage.getItem('wh_tab') || 'flow');
+  // โปรไฟล์ login รายที่ทำงาน (A1) — resolve จาก localStorage; null = ยังไม่ login → แสดงหน้า Login
+  const [profile, setProfile] = useState(() => resolveProfile(localStorage.getItem('wh_profile')));
+  const [tab, setTab] = useState(() => {
+    const initialProfile = resolveProfile(localStorage.getItem('wh_profile'));
+    const allowed = ROLE_TABS[initialProfile?.role] || [];
+    const saved = localStorage.getItem('wh_tab');
+    if (saved && (allowed.length === 0 || allowed.includes(saved))) return saved;
+    return allowed[0] || 'flow';
+  });
   // ทิศ slide ตอนสลับ tab (คอสเมติก) — เก็บ tab ก่อนหน้า + ทิศล่าสุดไว้ใน ref เพื่อคำนวณตอน render (ดูก่อน return หลัก)
   const prevTabRef = useRef(tab);
   const tabDirRef = useRef(1);
-  // โปรไฟล์ login รายที่ทำงาน (A1) — resolve จาก localStorage; null = ยังไม่ login → แสดงหน้า Login
-  const [profile, setProfile] = useState(() => resolveProfile(localStorage.getItem('wh_profile')));
+  const handleLogin = useCallback((nextProfile) => {
+    setProfile(nextProfile);
+    const defaultTab = ROLE_TABS[nextProfile?.role]?.[0];
+    if (defaultTab) setTab(defaultTab);
+  }, []);
   const logout = useCallback(() => { localStorage.removeItem('wh_profile'); setProfile(null); }, []);
   const [boxes, _setBoxes] = useState([]);
   const [boxesLoaded, setBoxesLoaded] = useState(false);
@@ -323,39 +335,6 @@ export default function App() {
     }, onErr('zoneAssignments'));
     return () => { unsubBoxes(); unsubItems(); unsubReceive(); unsubCatalog(); unsubBarcodeMap(); unsubCostMap(); unsubFactorMap(); unsubLotMap(); unsubNameMap?.(); unsubZone(); }; // nameMap เป็น null บน Android → ต้อง ?.
   }, [reportFirestoreError]);
-
-  // progress ใช้เฉพาะ Dashboard และ guard ตอนอัป Picklist ของ Desktop คลัง
-  // เปลี่ยน flow ↔ list ไม่สร้าง listener ใหม่เพราะ enabled ยังคง true; tab อื่น unsubscribe และล้าง state ทันที
-  const progressListenerEnabled = shouldSubscribeToProgress({
-    isAndroid: isAndroidMode,
-    role: profile?.role,
-    tab,
-  });
-  useEffect(() => {
-    if (!progressListenerEnabled) {
-      setScanProgress({});
-      setProgressLoaded(false);
-      return undefined;
-    }
-
-    setProgressLoaded(false);
-    const unsubscribe = onSnapshot(
-      collection(db, 'progress'),
-      { includeMetadataChanges: true },
-      snap => {
-        const data = {};
-        snap.docs.forEach(d => { data[d.id] = d.data().items || []; });
-        setScanProgress(data);
-        // Cache อาจว่าง/เก่า ห้ามใช้ปลด guard การอัป Picklistจนกว่า server จะยืนยัน
-        if (!snap.metadata.fromCache) setProgressLoaded(true);
-      },
-      err => {
-        setProgressLoaded(false);
-        reportFirestoreError(err, { source: 'progress', critical: false });
-      },
-    );
-    return unsubscribe;
-  }, [progressListenerEnabled, reportFirestoreError]);
 
   // ประวัติใช้เฉพาะหน้า Box List ของ Desktop คลัง และอ่านเฉพาะช่วง retention จริง 30 วัน
   const historyListenerEnabled = shouldSubscribeToHistory({
@@ -973,6 +952,46 @@ export default function App() {
     () => computeCatalogByPacker(catalog, zoneAssignments, PACKERS),
     [catalog, zoneAssignments],
   );
+  // progress ใช้เฉพาะ:
+  // 1) Desktop คลัง (Dashboard + หน้ารายการเบิกสินค้า)
+  // 2) Desktop สาขา (หน้า Dashboard) เฉพาะตอนที่มีรอบเบิกของสาขานั้นจริงเท่านั้น (คลังทำสาขาอื่นหรืออยู่แท็บรับสินค้า = 0 reads)
+  const hasMatchingBranchCatalog = useMemo(
+    () => (profile?.role === 'branch'
+      ? hasActivePicklistForBranch({ branchCode: profile.code, catalogByPacker, catalogMeta })
+      : false),
+    [profile, catalogByPacker, catalogMeta],
+  );
+  const progressListenerEnabled = shouldSubscribeToProgress({
+    isAndroid: isAndroidMode,
+    role: profile?.role,
+    tab,
+    hasMatchingBranchCatalog,
+  });
+  useEffect(() => {
+    if (!progressListenerEnabled) {
+      setScanProgress({});
+      setProgressLoaded(false);
+      return undefined;
+    }
+
+    setProgressLoaded(false);
+    const unsubscribe = onSnapshot(
+      collection(db, 'progress'),
+      { includeMetadataChanges: true },
+      snap => {
+        const data = {};
+        snap.docs.forEach(d => { data[d.id] = d.data().items || []; });
+        setScanProgress(data);
+        // Cache อาจว่าง/เก่า ห้ามใช้ปลด guard การอัป Picklistจนกว่า server จะยืนยัน
+        if (!snap.metadata.fromCache) setProgressLoaded(true);
+      },
+      err => {
+        setProgressLoaded(false);
+        reportFirestoreError(err, { source: 'progress', critical: false });
+      },
+    );
+    return unsubscribe;
+  }, [progressListenerEnabled, reportFirestoreError]);
   const [showZoneAssign, setShowZoneAssign] = useState(false);
   const [showPicklistView, setShowPicklistView] = useState(false); // popup 📋 ดูรายการ Picklist (desktop, tab list)
   const [showClearPicklist, setShowClearPicklist] = useState(false);
@@ -1541,7 +1560,7 @@ export default function App() {
   if (!profile) {
     return (
       <>
-        <Login onLogin={setProfile} showToast={showToast} reportFirestoreError={reportFirestoreError} />
+        <Login onLogin={handleLogin} showToast={showToast} reportFirestoreError={reportFirestoreError} />
         <FirestoreStatusBanner alert={firestoreAlert} onDismiss={() => setFirestoreAlert(null)} />
         <Toast toasts={toasts} />
       </>
@@ -1568,10 +1587,14 @@ export default function App() {
     );
   }
 
+  const visibleTabs = (ROLE_TABS[profile.role] || [])
+    .map(key => TABS.find(t => t.k === key))
+    .filter(Boolean);
+
   // ทิศ slide: แท็บใหม่อยู่ขวาของเดิม (index มากกว่า) → เลื่อนเข้าจากขวา (+1), ซ้าย → -1
   // เก็บใน ref (คงที่ตลอดอายุ tab นั้น) → re-render อื่นที่ไม่ได้สลับ tab ไม่ทำ --dir กระตุกกลางอนิเมชั่น
   if (prevTabRef.current !== tab) {
-    const order = TABS.map(t => t.k);
+    const order = visibleTabs.map(t => t.k);
     tabDirRef.current = order.indexOf(tab) > order.indexOf(prevTabRef.current) ? 1 : -1;
     prevTabRef.current = tab;
   }
@@ -1581,7 +1604,7 @@ export default function App() {
       <div className="topbar">
         <h1>Warehouse - Inbound &amp; Outbound</h1>
         <div className="tabs">
-          {TABS.filter(t => (ROLE_TABS[profile.role] || []).includes(t.k)).map((t) => {
+          {visibleTabs.map((t) => {
             const problemReceiveN = boxes.filter(b => b.problemReported && !b.problemResolved).length;
             const problemOutboundN = boxes.filter(b => b.problemReviewed && !b.problemResolved).length;
             const badgeCount = t.k === 'receive' ? boxes.filter(b => b.receivePending).length + problemReceiveN
@@ -1619,7 +1642,11 @@ export default function App() {
           <>
             <div className="screen-label">
               <span className="num">00</span> Dashboard แพ็คกิ้ง
-              <span className="desc">— ติดตามความคืบหน้าพนักงานแพ็คกิ้งแต่ละคน</span>
+              <span className="desc">
+                {profile.role === 'branch'
+                  ? `— ติดตามสถานะการจัดสินค้ารอบเบิกของ ${branchLabel(profile.code)} (${profile.code})`
+                  : '— ติดตามความคืบหน้าพนักงานแพ็คกิ้งแต่ละคน'}
+              </span>
             </div>
             <PackerDashboard
               catalogByPacker={catalogByPacker}
@@ -1628,6 +1655,7 @@ export default function App() {
               itemsByBox={itemsByBox}
               PACKERS={PACKERS}
               scanProgress={scanProgress}
+              branchCode={profile.role === 'branch' ? profile.code : null}
             />
           </>
         )}
