@@ -29,11 +29,13 @@ export const PACKER_SOFT_COLORS = [
 
 export const DEFAULT_AVATAR_SRC = '/characters/chibi/apprentice.png';
 export const DEFAULT_SHEET_SRC = '/characters/chibi/sheets/apprentice.png';
+export const DEFAULT_SLEEP_SRC = '/characters/chibi/sleep/apprentice.png';
 
 export const PACKER_AVATARS = {
   'EMP-01': {
     src: '/characters/chibi/emp-01.png',
     sheetSrc: '/characters/chibi/sheets/emp-01.png',
+    sleepSrc: '/characters/chibi/sleep/emp-01.png',
     color: '#e8692b',
     accentSoft: '#fde8da',
     title: 'นักปรุงยาอำพัน',
@@ -41,6 +43,7 @@ export const PACKER_AVATARS = {
   'EMP-02': {
     src: '/characters/chibi/emp-02.png',
     sheetSrc: '/characters/chibi/sheets/emp-02.png',
+    sleepSrc: '/characters/chibi/sleep/emp-02.png',
     color: '#2b6ce8',
     accentSoft: '#e0ebfd',
     title: 'นักจดคัมภีร์',
@@ -48,6 +51,7 @@ export const PACKER_AVATARS = {
   'EMP-03': {
     src: '/characters/chibi/emp-03.png',
     sheetSrc: '/characters/chibi/sheets/emp-03.png',
+    sleepSrc: '/characters/chibi/sleep/emp-03.png',
     color: '#4f8a3e',
     accentSoft: '#e2f1dd',
     title: 'นักสมุนไพร',
@@ -55,6 +59,7 @@ export const PACKER_AVATARS = {
   'EMP-04': {
     src: '/characters/chibi/emp-04.png',
     sheetSrc: '/characters/chibi/sheets/emp-04.png',
+    sleepSrc: '/characters/chibi/sleep/emp-04.png',
     color: '#c94a6a',
     accentSoft: '#fae2e8',
     title: 'ผู้ดูแลหีบสินค้า',
@@ -62,6 +67,7 @@ export const PACKER_AVATARS = {
   'EMP-05': {
     src: '/characters/chibi/emp-05.png',
     sheetSrc: '/characters/chibi/sheets/emp-05.png',
+    sleepSrc: '/characters/chibi/sleep/emp-05.png',
     color: '#7c52c7',
     accentSoft: '#ece4fa',
     title: 'จอมเวทสแกน',
@@ -69,6 +75,7 @@ export const PACKER_AVATARS = {
   'EMP-06': {
     src: '/characters/chibi/emp-06.png',
     sheetSrc: '/characters/chibi/sheets/emp-06.png',
+    sleepSrc: '/characters/chibi/sleep/emp-06.png',
     color: '#1b8a99',
     accentSoft: '#dcf1f4',
     title: 'นักสำรวจความเย็น',
@@ -80,7 +87,11 @@ export const CHIBI_SPRITE_METRICS = {
   drawSize: 76, // logical CSS px on WarehouseScene canvas
   footPadRatio: 10 / 256,
   topPadRatio: 15 / 256,
+  sleepTopPadRatio: 45 / 256,
 };
+
+// ระยะเวลาว่างก่อนงีบหลับ (3 นาที) เมื่อมี Picklist แต่ยังไม่มีการสแกน
+export const SLEEP_IDLE_MS = 180_000;
 
 // 4-beat fallback sequence for 3-frame puppet sheets: STRIDE A → IDLE → STRIDE B → IDLE
 export const WALK_FRAME_SEQUENCE = [1, 0, 2, 0];
@@ -95,6 +106,11 @@ export const ALL_CHIBI_SHEET_SRCS = [
   DEFAULT_SHEET_SRC,
 ];
 
+export const ALL_CHIBI_SLEEP_SRCS = [
+  ...Object.values(PACKER_AVATARS).map((entry) => entry.sleepSrc),
+  DEFAULT_SLEEP_SRC,
+];
+
 export function getPackerAvatar(code, index = 0) {
   const safeIndex = Math.max(0, Number.isFinite(index) ? Math.floor(index) : 0);
   const entry = code ? PACKER_AVATARS[code] : null;
@@ -103,6 +119,7 @@ export function getPackerAvatar(code, index = 0) {
       code,
       src: entry.src,
       sheetSrc: entry.sheetSrc,
+      sleepSrc: entry.sleepSrc,
       color: entry.color,
       accentSoft: entry.accentSoft,
       title: entry.title,
@@ -113,6 +130,7 @@ export function getPackerAvatar(code, index = 0) {
     code: code || '',
     src: DEFAULT_AVATAR_SRC,
     sheetSrc: DEFAULT_SHEET_SRC,
+    sleepSrc: DEFAULT_SLEEP_SRC,
     color: PACKER_COLORS[safeIndex % PACKER_COLORS.length],
     accentSoft: PACKER_SOFT_COLORS[safeIndex % PACKER_SOFT_COLORS.length],
     title: 'สมาชิกกิลด์ฝึกหัด',
@@ -125,11 +143,42 @@ export function isPackerComplete(need, got) {
 }
 
 /**
+ * ตัดสินว่าตัวละครควรเข้าสู่ท่านั่งหลับ (Zzz) หรือไม่:
+ * - โหมดจำลอง หรือกำลังเดิน หรือแพ็คครบ 100% แล้ว → ตื่นเสมอ
+ * - ยังไม่มีไฟล์ Picklist → หลับทุกคนรอหน้าทางเดินหลัก
+ * - มี Picklist แต่คนนี้ไม่มีงาน (need <= 0) หรือไม่มีการสแกนเกิน 3 นาที → งีบหลับ
+ */
+export function isPackerSleeping({
+  hasCatalog = false,
+  simActive = false,
+  walking = false,
+  done = false,
+  need = 0,
+  lastActive = 0,
+  now = 0,
+  idleThresholdMs = SLEEP_IDLE_MS,
+} = {}) {
+  if (simActive || walking || done) return false;
+  if (!hasCatalog) return true;
+  if (!(Number(need) > 0)) return true;
+  if (Number.isFinite(lastActive) && Number.isFinite(now) && (now - lastActive) >= idleThresholdMs) {
+    return true;
+  }
+  return false;
+}
+
+/**
  * คำนวณกรอบวาดตัวละครบน Canvas โดยยึด anchor (x, y) ที่จุดฝ่าเท้าตรงกลาง
  */
-export function computeChibiSpriteRect(x, y, drawSize = CHIBI_SPRITE_METRICS.drawSize, metrics = CHIBI_SPRITE_METRICS) {
+export function computeChibiSpriteRect(
+  x,
+  y,
+  drawSize = CHIBI_SPRITE_METRICS.drawSize,
+  metrics = CHIBI_SPRITE_METRICS,
+  { sleeping = false } = {}
+) {
   const footPad = drawSize * metrics.footPadRatio;
-  const topPad = drawSize * metrics.topPadRatio;
+  const topPad = drawSize * (sleeping ? (metrics.sleepTopPadRatio ?? metrics.topPadRatio) : metrics.topPadRatio);
   const drawX = x - drawSize / 2;
   const drawY = y - drawSize + footPad;
   const headTop = drawY + topPad;
@@ -268,4 +317,160 @@ export function resolveNamePillLayout(pills, { pillHeight = 19, gapY = 3, minY =
     result.set(item.code, y);
   }
   return result;
+}
+
+/**
+ * ตรวจจับว่ามีการสแกนจริงเพิ่มขึ้นจากหน้างานหรือไม่ (เทียบ got ต่อ boxId + sku)
+ * ใช้สั่งปิดโหมดจำลองอัตโนมัติทันทีที่มีการสแกนจริงจาก PDA เข้ามา
+ */
+export function hasNewLiveScan(prevProgress, nextProgress) {
+  if (!nextProgress || typeof nextProgress !== 'object') return false;
+  const prevTotals = new Map();
+  if (prevProgress && typeof prevProgress === 'object') {
+    Object.entries(prevProgress).forEach(([boxId, items]) => {
+      (items || []).forEach((it) => {
+        if (!it || !it.sku) return;
+        const key = `${boxId}::${it.sku}`;
+        prevTotals.set(key, (prevTotals.get(key) || 0) + (Number(it.got) || 0));
+      });
+    });
+  }
+  const nextTotals = new Map();
+  Object.entries(nextProgress).forEach(([boxId, items]) => {
+    (items || []).forEach((it) => {
+      if (!it || !it.sku) return;
+      const key = `${boxId}::${it.sku}`;
+      nextTotals.set(key, (nextTotals.get(key) || 0) + (Number(it.got) || 0));
+    });
+  });
+  for (const [key, nextGot] of nextTotals.entries()) {
+    if (nextGot > (prevTotals.get(key) || 0)) return true;
+  }
+  return false;
+}
+
+export const SIM_RUN_ID = 'sim-demo-run';
+
+// เส้นทางจำลองหลากหลายโซน: เดินขึ้นเชลฟ์ 8 (หันหลัง Row 1), เดินลง/ข้ามทางเดิน (หันหน้า Row 0), และรวมโซน COOL/นอกอาคาร
+const SIM_ROUTE_TEMPLATES = [
+  ['B85', 'A12', 'COOL', 'D74', 'C21'],
+  ['D84', 'E22', 'L', 'F83', 'B14'],
+  ['F85', 'COOL', 'G23', 'H82', 'M'],
+  ['H85', 'G12', 'N', 'J74', 'I21'],
+  ['J85', 'S', 'I14', 'K81', 'D23'],
+  ['K85', 'COOL', 'H22', 'E84', 'A52'],
+];
+
+/**
+ * สร้างชุดข้อมูลจำลองครบทั้ง Picklist, ลังเปิด และ scanProgress ในหน่วยความจำ (0 Firestore)
+ */
+export function createSimulationScenario(packers = []) {
+  const catalogByPacker = {};
+  const boxes = [];
+  const scanProgress = {};
+  let totalNeed = 0;
+
+  (packers || []).forEach((packer, idx) => {
+    const code = packer?.code;
+    if (!code) return;
+    const locations = SIM_ROUTE_TEMPLATES[idx % SIM_ROUTE_TEMPLATES.length];
+    const items = locations.map((location, itemIdx) => ({
+      sku: `SIM-${code}-${itemIdx + 1}`,
+      location,
+      qty: 2,
+      picklistRunId: SIM_RUN_ID,
+    }));
+    catalogByPacker[code] = items;
+    totalNeed += items.reduce((sum, it) => sum + it.qty, 0);
+
+    const boxId = `SIM-BOX-${code}`;
+    boxes.push({
+      id: boxId,
+      status: 'open',
+      packer: { code, name: packer.name || code },
+      picklistRunId: SIM_RUN_ID,
+    });
+    scanProgress[boxId] = items.map((it) => ({
+      sku: it.sku,
+      got: 0,
+      need: it.qty,
+      location: it.location,
+      picklistRunId: SIM_RUN_ID,
+    }));
+  });
+
+  return {
+    catalogByPacker,
+    boxes,
+    itemsByBox: {},
+    scanProgress,
+    stepCount: 0,
+    totalNeed,
+    totalGot: 0,
+    completed: totalNeed === 0,
+  };
+}
+
+/**
+ * ขยับการสแกนจำลองทีละรอบแบบ pure function:
+ * สุ่มเลือกพนักงานที่ยังไม่ครบ 100% จำนวน 1..burstPackers คน แล้วเพิ่มยอดชิ้น +1 หรือ +2
+ * เมื่อครบ 100% ทุกคนแล้วจะคืน state เดิมเพื่อค้างท่าฉลองมงกุฎทองไว้
+ */
+export function advanceSimulationState(simState, { burstPackers = 2, rng = Math.random } = {}) {
+  if (!simState || simState.completed) return simState;
+
+  const boxIds = Object.keys(simState.scanProgress || {});
+  const incompleteBoxIds = boxIds.filter((boxId) =>
+    (simState.scanProgress[boxId] || []).some((it) => (Number(it.got) || 0) < (Number(it.need) || 0))
+  );
+  if (incompleteBoxIds.length === 0) {
+    return { ...simState, completed: true };
+  }
+
+  // สลับลำดับแบบเบา ๆ เพื่อกระจายให้ทุกคนได้เดินสลับกันอย่างเป็นธรรมชาติ
+  const pool = [...incompleteBoxIds];
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(rng() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+  const pickCount = Math.min(pool.length, Math.max(1, burstPackers));
+  const chosen = new Set(pool.slice(0, pickCount));
+
+  const nextScanProgress = {};
+  let nextTotalGot = 0;
+
+  boxIds.forEach((boxId) => {
+    const items = simState.scanProgress[boxId] || [];
+    if (!chosen.has(boxId)) {
+      nextScanProgress[boxId] = items;
+      items.forEach((it) => { nextTotalGot += Number(it.got) || 0; });
+      return;
+    }
+
+    // เลือก SKU แรกที่ยังไม่ครบของพนักงานคนนี้ เพื่อให้เดินไล่ทีละจุดและโชว์จังหวะ +1/+2 ชัดเจน
+    let incremented = false;
+    const nextItems = items.map((it) => {
+      const got = Number(it.got) || 0;
+      const need = Number(it.need) || 0;
+      if (!incremented && got < need) {
+        incremented = true;
+        const remain = need - got;
+        const add = remain >= 2 && rng() < 0.42 ? 2 : 1;
+        const updatedGot = Math.min(need, got + add);
+        nextTotalGot += updatedGot;
+        return { ...it, got: updatedGot };
+      }
+      nextTotalGot += got;
+      return it;
+    });
+    nextScanProgress[boxId] = nextItems;
+  });
+
+  return {
+    ...simState,
+    scanProgress: nextScanProgress,
+    stepCount: (simState.stepCount || 0) + 1,
+    totalGot: nextTotalGot,
+    completed: nextTotalGot >= simState.totalNeed,
+  };
 }

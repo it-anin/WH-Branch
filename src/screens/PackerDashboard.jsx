@@ -2,18 +2,24 @@ import { useRef, useEffect, useState } from 'react';
 import { effectivePicklistRunKey, picklistRunKeysOf } from '../units.js';
 import {
   ALL_CHIBI_SHEET_SRCS,
+  ALL_CHIBI_SLEEP_SRCS,
   ALL_CHIBI_SRCS,
   CHIBI_SPRITE_METRICS,
   DEFAULT_AVATAR_SRC,
   DEFAULT_SHEET_SRC,
+  DEFAULT_SLEEP_SRC,
+  advanceSimulationState,
   computeChibiSpriteRect,
   computeOutsideZoneSlotOffset,
   computeWalkSpeed,
   computeWalkStepIntervalMs,
+  createSimulationScenario,
   getPackerAvatar,
+  hasNewLiveScan,
   inspectSpriteSheetGrid,
   isFootstepContactBeat,
   isPackerComplete,
+  isPackerSleeping,
   resolveNamePillLayout,
   selectSpriteFrameCoord,
 } from '../packerAvatars.js';
@@ -295,9 +301,10 @@ function drawShelfTop(ctx, z, r, active, marks) {
   ctx.stroke();
 }
 
-// ─── 2D Chibi Portrait + Walk Sprite Sheet Cache ───
+// ─── 2D Chibi Portrait + Walk Sprite Sheet + Sleep Pose Cache ───
 const chibiImageCache = {};
 const chibiSheetCache = {};
+const chibiSleepCache = {};
 if (typeof Image !== 'undefined') {
   ALL_CHIBI_SRCS.forEach((src) => {
     const img = new Image();
@@ -311,14 +318,26 @@ if (typeof Image !== 'undefined') {
     img.src = src;
     chibiSheetCache[src] = img;
   });
+  ALL_CHIBI_SLEEP_SRCS.forEach((src) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.src = src;
+    chibiSleepCache[src] = img;
+  });
 }
 
-function getChibiSpriteSource(avatarSrc, sheetSrc) {
+function getChibiSpriteSource(avatarSrc, sheetSrc, sleepSrc) {
   const rawPortrait = chibiImageCache[avatarSrc] || chibiImageCache[DEFAULT_AVATAR_SRC];
   const fallbackPortrait = chibiImageCache[DEFAULT_AVATAR_SRC];
   const portraitImg = (rawPortrait && rawPortrait.complete && rawPortrait.naturalWidth > 0)
     ? rawPortrait
     : (fallbackPortrait && fallbackPortrait.complete && fallbackPortrait.naturalWidth > 0 ? fallbackPortrait : null);
+
+  const rawSleep = chibiSleepCache[sleepSrc] || chibiSleepCache[DEFAULT_SLEEP_SRC];
+  const fallbackSleep = chibiSleepCache[DEFAULT_SLEEP_SRC];
+  const sleepImg = (rawSleep && rawSleep.complete && rawSleep.naturalWidth > 0)
+    ? rawSleep
+    : (fallbackSleep && fallbackSleep.complete && fallbackSleep.naturalWidth > 0 ? fallbackSleep : null);
 
   const sheet = chibiSheetCache[sheetSrc] || chibiSheetCache[DEFAULT_SHEET_SRC];
   if (sheet && sheet.complete && sheet.naturalWidth >= CHIBI_SPRITE_METRICS.canvasSize && sheet.naturalHeight >= CHIBI_SPRITE_METRICS.canvasSize) {
@@ -327,6 +346,7 @@ function getChibiSpriteSource(avatarSrc, sheetSrc) {
     return {
       sheetImg: sheet,
       portraitImg,
+      sleepImg,
       frameSize,
       ...grid,
     };
@@ -335,6 +355,7 @@ function getChibiSpriteSource(avatarSrc, sheetSrc) {
     return {
       sheetImg: portraitImg,
       portraitImg,
+      sleepImg,
       frameSize: portraitImg.naturalWidth,
       cols: 1,
       rows: 1,
@@ -489,14 +510,39 @@ function drawDestinationTag(ctx, label, x, y, color) {
   ctx.restore();
 }
 
+// วาดฟองสะดุ้งตื่น (!) สีทองอุ่นเมื่อพนักงานตื่นจากงีบหลับ
+function drawWakeBadge(ctx, x, y, wakeT) {
+  const progress = 1 - wakeT;
+  const popScale = progress < 0.25 ? 0.6 + (progress / 0.25) * 0.55 : 1.15 - ((progress - 0.25) / 0.75) * 0.15;
+  const alpha = Math.min(1, wakeT * 2.4);
+  ctx.save();
+  ctx.globalAlpha = alpha;
+  ctx.translate(x, y - progress * 8);
+  ctx.scale(popScale, popScale);
+  ctx.fillStyle = '#ffe270';
+  ctx.strokeStyle = '#6e430c';
+  ctx.lineWidth = 1.6;
+  ctx.beginPath();
+  ctx.arc(0, 0, 8.5, 0, Math.PI * 2);
+  ctx.fill();
+  ctx.stroke();
+  ctx.fillStyle = '#5c2f05';
+  ctx.font = '900 12px system-ui, sans-serif';
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  ctx.fillText('!', 0, 0.5);
+  ctx.restore();
+}
+
 // วาดเฉพาะร่างตัวละคร + เงา (คืนค่าหัวสำหรับวางป้ายชื่อใน pass ถัดไปเพื่อหลบซ้อนอัตโนมัติ)
 function drawChibiBody(ctx, ch, t, reducedMotion) {
   const x = ch.x;
   const y = ch.y;
   const walking = ch.wp && ch.wp.length > 0;
-  const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc);
+  const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc);
+  const isSleeping = Boolean(ch.sleeping && !walking);
 
-  // คำนวณความสูงเด้ง (เดิน + กระโดดหยิบของ + กระโดดดีใจครบ 100%)
+  // คำนวณความสูงเด้ง (เดิน + กระโดดหยิบของ + กระโดดดีใจครบ 100% + นั่งหลับ + สะดุ้งตื่น)
   let hop = 0;
   let tilt = 0;
   let sx = 1;
@@ -531,11 +577,26 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
         sx = 1 + squash;
         sy = 1 - squash;
       }
+    } else if (isSleeping) {
+      // นั่งงีบหลับ: หายใจช้า ๆ ละมุน ไม่โยกแรง
+      const sleepBreath = Math.sin(t * 0.0017 + ch.idlePhase);
+      sx = 1 + sleepBreath * 0.018;
+      sy = 1 - sleepBreath * 0.024;
+      tilt = 0;
     } else {
       const breath = Math.sin(t * 0.0024 + ch.idlePhase);
       sx = 1 - breath * 0.012;
       sy = 1 + breath * 0.02;
       tilt = Math.sin(t * 0.0014 + ch.idlePhase * 1.7) * 0.022;
+    }
+
+    // สะดุ้งตื่นเบา ๆ ตอนเพิ่งลุกจากงีบหลับ (เมื่อมีสแกนเข้าหรือเริ่มจำลอง)
+    if (ch.wakeT > 0) {
+      const wp = 1 - ch.wakeT;
+      const arc = Math.sin(wp * Math.PI);
+      hop += arc * 7.5;
+      sx *= 1 - arc * 0.06;
+      sy *= 1 + arc * 0.08;
     }
 
     // Elastic Turn Pop นุ่ม ๆ (~160ms) เวลาพลิกทิศเดิน — ไม่บีบตัวผ่าน 0 จึงไม่กระพริบ
@@ -548,41 +609,47 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
     }
   }
 
-  // เงาใต้ฝ่าเท้า — ย่อเบา ๆ ตามจังหวะก้าว/กระโดด
+  // เงาใต้ฝ่าเท้า — ย่อเบา ๆ ตามจังหวะก้าว/กระโดด หรือกว้างนุ่มขึ้นตอนนั่งหลับ
   const eightFrameLift = (walking && sprite?.isEightFrame && !reducedMotion)
     ? Math.abs(Math.sin((ch.walkCycleIdx * Math.PI) / 4)) * 2.8
     : 0;
   const shadowScale = Math.max(0.68, 1 - (hop + eightFrameLift) / 28);
+  const shadowRx = isSleeping ? 18.5 : 16;
+  const shadowRy = isSleeping ? 5.2 : 4.6;
   ctx.save();
-  ctx.fillStyle = 'rgba(58, 38, 16, 0.21)';
+  ctx.fillStyle = isSleeping ? 'rgba(58, 38, 16, 0.24)' : 'rgba(58, 38, 16, 0.21)';
   ctx.beginPath();
-  ctx.ellipse(x, y + 1.5, 16 * shadowScale, 4.6 * shadowScale, 0, 0, Math.PI * 2);
+  ctx.ellipse(x, y + 1.5, shadowRx * shadowScale, shadowRy * shadowScale, 0, 0, Math.PI * 2);
   ctx.fill();
   ctx.restore();
 
-  const localRect = computeChibiSpriteRect(0, 0, CHIBI_DRAW_SIZE, CHIBI_SPRITE_METRICS);
-  const dirSign = ch.facing < 0 ? -1 : 1;
+  const localRect = computeChibiSpriteRect(0, 0, CHIBI_DRAW_SIZE, CHIBI_SPRITE_METRICS, { sleeping: isSleeping });
+  const dirSign = isSleeping ? 1 : (ch.facing < 0 ? -1 : 1);
 
   ctx.save();
   ctx.translate(x, y - hop);
   ctx.rotate(tilt);
   ctx.scale(dirSign * sx, sy);
   if (sprite) {
-    const coord = selectSpriteFrameCoord({
-      walking: walking && !reducedMotion,
-      walkCycleIdx: ch.walkCycleIdx,
-      walkingNorth: ch.walkingNorth,
-      cols: sprite.cols,
-      rows: sprite.rows,
-    });
-    if (coord.useIdlePortrait && sprite.portraitImg) {
-      ctx.drawImage(sprite.portraitImg, localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH);
+    if (isSleeping && sprite.sleepImg) {
+      ctx.drawImage(sprite.sleepImg, localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH);
     } else {
-      ctx.drawImage(
-        sprite.sheetImg,
-        coord.col * sprite.frameSize, coord.row * sprite.frameSize, sprite.frameSize, sprite.frameSize,
-        localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH
-      );
+      const coord = selectSpriteFrameCoord({
+        walking: walking && !reducedMotion,
+        walkCycleIdx: ch.walkCycleIdx,
+        walkingNorth: ch.walkingNorth,
+        cols: sprite.cols,
+        rows: sprite.rows,
+      });
+      if (coord.useIdlePortrait && sprite.portraitImg) {
+        ctx.drawImage(sprite.portraitImg, localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH);
+      } else {
+        ctx.drawImage(
+          sprite.sheetImg,
+          coord.col * sprite.frameSize, coord.row * sprite.frameSize, sprite.frameSize, sprite.frameSize,
+          localRect.drawX, localRect.drawY, localRect.drawW, localRect.drawH
+        );
+      }
     }
   } else {
     drawSoftFallbackChibi(ctx, ch, localRect);
@@ -599,7 +666,7 @@ function drawChibiBody(ctx, ch, t, reducedMotion) {
   };
 }
 
-// วาดป้ายชื่อแคปซูล + แท็ก → B85 / มงกุฎ 100% / ป๊อปอัพ +N หลังจัดหลบซ้อนแล้ว
+// วาดป้ายชื่อแคปซูล + แท็ก → B85 / มงกุฎ 100% / สะดุ้งตื่น (!) / ป๊อปอัพ +N หลังจัดหลบซ้อนแล้ว
 function drawChibiOverlays(ctx, bodyMeta, resolvedPillY, t, reducedMotion) {
   const { ch, x, pillW } = bodyMeta;
   const pillY = resolvedPillY;
@@ -621,6 +688,25 @@ function drawChibiOverlays(ctx, bodyMeta, resolvedPillY, t, reducedMotion) {
     // มงกุฎทองฉลองเมื่อแพ็คครบ 100%
     drawCompletionCrown(ctx, x, Math.max(9, topAnchorY), t, reducedMotion);
     topAnchorY -= 16;
+  } else if (ch.sleeping && reducedMotion) {
+    // ป้าย Zzz นิ่งสำหรับผู้ใช้ที่เปิด prefers-reduced-motion
+    ctx.save();
+    ctx.font = 'italic bold 11px system-ui, sans-serif';
+    ctx.textAlign = 'left';
+    ctx.textBaseline = 'middle';
+    ctx.lineWidth = 3;
+    ctx.strokeStyle = 'rgba(255, 251, 242, 0.95)';
+    ctx.strokeText('Zzz', x + pillW / 2 + 4, pillY);
+    ctx.fillStyle = '#6c583c';
+    ctx.fillText('Zzz', x + pillW / 2 + 4, pillY);
+    ctx.restore();
+  }
+
+  // ฟองสะดุ้งตื่น (!) สั้น ๆ ตอนเพิ่งลุกจากงีบหลับ
+  if (ch.wakeT > 0 && !reducedMotion) {
+    const wakeX = nearTop ? x + pillW / 2 + 16 : x + pillW / 2 + 10;
+    const wakeY = nearTop ? pillY : pillY - 6;
+    drawWakeBadge(ctx, wakeX, wakeY, ch.wakeT);
   }
 
   // ป๊อปอัพตอนหยิบสินค้าสำเร็จ (+1 / +2 / +3 ขวดยาทองเรืองแสง)
@@ -665,6 +751,27 @@ function drawParticles(ctx, particles) {
       ctx.beginPath();
       ctx.arc(pt.x, pt.y, pt.size * (1.35 - ratio * 0.45), 0, Math.PI * 2);
       ctx.fill();
+      ctx.restore();
+    } else if (pt.kind === 'zzz') {
+      // ฟอง Zzz ลอยนุ่ม ๆ ขึ้นบน-ขวา พร้อมขยายขนาดเล็กน้อยและค่อย ๆ จางหาย
+      const age = 1 - ratio;
+      const fadeIn = Math.min(1, age / 0.18);
+      const fadeOut = Math.min(1, ratio / 0.35);
+      const alpha = fadeIn * fadeOut * 0.88;
+      const wobbleX = Math.sin(age * Math.PI * 2.2 + (pt.driftPhase || 0)) * 3.5;
+      const fontSize = Math.round(pt.size * (0.78 + age * 0.48));
+      const glyph = age < 0.35 ? 'z' : 'Z';
+      ctx.save();
+      ctx.globalAlpha = alpha;
+      ctx.font = `italic 800 ${fontSize}px system-ui, sans-serif`;
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.lineWidth = 3.2;
+      ctx.lineJoin = 'round';
+      ctx.strokeStyle = 'rgba(255, 251, 242, 0.95)';
+      ctx.strokeText(glyph, pt.x + wobbleX, pt.y);
+      ctx.fillStyle = '#6c583c';
+      ctx.fillText(glyph, pt.x + wobbleX, pt.y);
       ctx.restore();
     } else {
       drawFourPointStar(ctx, pt.x, pt.y, pt.size * (0.55 + ratio * 0.55), pt.color, ratio * 0.95);
@@ -760,7 +867,17 @@ function renderScene(ctx, L, chars, particles, zonesInData, w, H, t, reducedMoti
 }
 
 // ── มุมมองคลังจำลอง 2D Chibi Fantasy (ผังจริง · อ่านอย่างเดียว ไม่แตะ flow) ──
-function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
+function WarehouseScene({
+  packers,
+  catalogByPacker,
+  boxes,
+  scanProgress,
+  hasCatalog,
+  simActive = false,
+  sceneResetToken = 0,
+  headerRight = null,
+  banner = null,
+}) {
   const wrapRef = useRef(null);
   const canvasRef = useRef(null);
   const [w, setW] = useState(900);
@@ -789,9 +906,20 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
   const particlesRef = useRef([]);
   const layoutRef = useRef(null);
   const prevProgRef = useRef({});
+  const prevHasCatalogRef = useRef(hasCatalog);
   const dataRef = useRef({});
   const activeRunKeysByPacker = Object.fromEntries(packers.map(p => [p.code, new Set(p.activeRunKeys || [])]));
-  dataRef.current = { packers, boxes, skuZone, skuLocation, packerZones, activeRunKeysByPacker };
+  dataRef.current = {
+    packers,
+    boxes,
+    skuZone,
+    skuLocation,
+    packerZones,
+    zonesInData,
+    activeRunKeysByPacker,
+    hasCatalog,
+    simActive,
+  };
 
   const spawnSparkles = (x, y, accentColor, count = 6, goldOnly = false) => {
     for (let s = 0; s < count; s++) {
@@ -820,9 +948,13 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
     spawnSparkles(ch.x, ch.y, ch.color, 6, false);
   };
 
-  // Sync metadata/progress (ชื่อ สี สถานะครบ 100%) เข้า charsRef แบบเรียลไทม์ + ตรวจจับจังหวะเพิ่งครบ 100% เพื่อกระโดดดีใจ
+  // Sync metadata/progress (ชื่อ สี สถานะครบ 100% ยอดงาน) เข้า charsRef แบบเรียลไทม์ + กระโดดดีใจตอนครบ 100%
   useEffect(() => {
+    const prevHasCatalog = prevHasCatalogRef.current;
+    prevHasCatalogRef.current = hasCatalog;
     if (!charsRef.current || !layoutRef.current) return;
+    const nowTs = performance.now();
+    const justLoadedCatalog = !prevHasCatalog && hasCatalog;
     const prevByCode = new Map(charsRef.current.map(c => [c.code, c]));
     charsRef.current = packers.map((p, i) => {
       const existing = prevByCode.get(p.code);
@@ -832,8 +964,11 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
         existing.color = p.color;
         existing.avatarSrc = p.avatarSrc;
         existing.sheetSrc = p.sheetSrc;
+        existing.sleepSrc = p.sleepSrc;
         existing.done = p.done;
         existing.pct = p.pct;
+        existing.need = p.need;
+        if (justLoadedCatalog) existing.lastActive = nowTs;
         if (justCompleted) {
           existing.cheerT = 1;
           spawnSparkles(existing.x, existing.y, existing.color, 10, true);
@@ -842,18 +977,72 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
       }
       const homePt = layoutRef.current.home[i] || { x: w / 2, y: layoutRef.current.mainAisleY, face: 1 };
       return {
-        code: p.code, name: p.name, color: p.color, avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc,
-        done: p.done, pct: p.pct,
+        code: p.code, name: p.name, color: p.color,
+        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc,
+        done: p.done, pct: p.pct, need: p.need,
         x: homePt.x, y: layoutRef.current.mainAisleY,
         facing: 1, turnPop: 0,
         walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
         idlePhase: i * 1.35,
+        sleeping: isPackerSleeping({ hasCatalog, simActive, walking: false, done: p.done, need: p.need, lastActive: nowTs, now: nowTs }),
+        zzzTimer: 260 + i * 240,
+        wakeT: 0,
         dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
-        lastActive: 0, cur: 'home', wp: [],
+        lastActive: nowTs, cur: 'home', wp: [],
       };
     });
-  }, [packers, w]);
+  }, [packers, w, hasCatalog, simActive]);
+
+  // รีเซ็ตสถานะตัวละครสะอาดเมื่อปิดโหมดจำลองหรือกดเริ่มรอบใหม่ (ไม่ให้เป้าจำลองค้างบนโหมดจริง)
+  useEffect(() => {
+    if (sceneResetToken <= 0 || !charsRef.current || !layoutRef.current) return;
+    const nowTs = performance.now();
+    const layout = layoutRef.current;
+    const pzNow = dataRef.current.packerZones || {};
+    const curHasCatalog = dataRef.current.hasCatalog;
+    const curSimActive = dataRef.current.simActive;
+    particlesRef.current = [];
+    prevProgRef.current = {};
+
+    charsRef.current.forEach((ch, i) => {
+      ch.targetZone = null;
+      ch.targetShelf = null;
+      ch.targetLevel = null;
+      ch.targetLocation = '';
+      ch.wp = [];
+      ch.walkingLabel = '';
+      ch.pendingPopCount = 0;
+      ch.pop = 0;
+      ch.popCount = 0;
+      ch.pickHop = 0;
+      ch.cheerT = 0;
+      ch.wakeT = 0;
+      ch.walkingNorth = false;
+      ch.walkCycleIdx = 0;
+      ch.walkStepT = 0;
+      ch.lastActive = nowTs;
+      const baseZone = (pzNow[ch.code] || [])[0];
+      const want = (baseZone && layout.standPos[baseZone]) ? baseZone : 'home';
+      const dest = want === 'home'
+        ? { x: (layout.home[i] || { x: w / 2 }).x, y: layout.mainAisleY, face: 1 }
+        : { ...layout.standPos[want] };
+      ch.x = dest.x;
+      ch.y = dest.y;
+      ch.cur = want === 'home' ? 'home' : (OUTSIDE_SET.has(want) ? `${want}:0` : `${want}:`);
+      ch.facing = dest.face < 0 ? -1 : 1;
+      ch.sleeping = isPackerSleeping({
+        hasCatalog: curHasCatalog,
+        simActive: curSimActive,
+        walking: false,
+        done: ch.done,
+        need: ch.need,
+        lastActive: nowTs,
+        now: nowTs,
+      });
+      ch.zzzTimer = 260 + i * 240;
+    });
+  }, [sceneResetToken, w]);
 
   useEffect(() => {
     const el = wrapRef.current;
@@ -928,7 +1117,7 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
     prevProgRef.current = cur;
   }, [scanProgress]);
 
-  // เกมลูป (HiDPI smooth rendering + Sprite Sheet walk cycle + 2-Stage Scan + Smart Overlap)
+  // เกมลูป (HiDPI smooth rendering + 8-Frame 2-Dir Walk + Sleeping Zzz + 2-Stage Scan + Smart Overlap)
   useEffect(() => {
     const canvas = canvasRef.current;
     if (!canvas) return;
@@ -1003,17 +1192,30 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
       }
     };
 
+    const initNow = performance.now();
     if (!charsRef.current) {
       const initialChars = packers.map((p, i) => ({
-        code: p.code, name: p.name, color: p.color, avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc,
-        done: p.done, pct: p.pct,
+        code: p.code, name: p.name, color: p.color,
+        avatarSrc: p.avatarSrc, sheetSrc: p.sheetSrc, sleepSrc: p.sleepSrc,
+        done: p.done, pct: p.pct, need: p.need,
         x: nextLayout.home[i].x, y: nextLayout.mainAisleY,
         facing: 1, turnPop: 0,
         walkPhase: 0, walkStepT: 0, walkCycleIdx: 0, walkingNorth: false, walkSpeed: 150,
         idlePhase: i * 1.35,
+        sleeping: isPackerSleeping({
+          hasCatalog: dataRef.current.hasCatalog,
+          simActive: dataRef.current.simActive,
+          walking: false,
+          done: p.done,
+          need: p.need,
+          lastActive: initNow,
+          now: initNow,
+        }),
+        zzzTimer: 260 + i * 240,
+        wakeT: 0,
         dustT: 0, pop: 0, popCount: 0, pendingPopCount: 0, pickHop: 0, cheerT: 0, walkingLabel: '',
         targetZone: null, targetShelf: null, targetLevel: null, targetLocation: '',
-        lastActive: 0, cur: 'home', wp: [],
+        lastActive: initNow, cur: 'home', wp: [],
       }));
       const outsideOffsets = buildOutsideIndexMap(initialChars, nextLayout);
       initialChars.forEach((ch, i) => {
@@ -1047,6 +1249,7 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
       const particles = particlesRef.current;
       const layout = layoutRef.current;
       const { mainAisleY, roomBottom, doorX } = layout;
+      const { zonesInData: liveZones, hasCatalog: curHasCatalog, simActive: curSimActive } = dataRef.current;
       const outsideOffsets = buildOutsideIndexMap(chars, layout);
 
       chars.forEach((ch, i) => {
@@ -1111,7 +1314,7 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
             if (Math.abs(dx) > 2) setFacing(ch, dx > 0 ? 1 : -1, true);
             ch.walkingNorth = dy < 0 && Math.abs(dy) >= Math.abs(dx);
 
-            const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc);
+            const sprite = getChibiSpriteSource(ch.avatarSrc, ch.sheetSrc, ch.sleepSrc);
             const isEightFrame = Boolean(sprite?.isEightFrame);
             const cycleLen = sprite?.cycleLength || 4;
             const stepInterval = computeWalkStepIntervalMs(ch.walkSpeed || 160, isEightFrame);
@@ -1146,6 +1349,40 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
           }
         }
 
+        // ประเมินสถานะงีบหลับ (Zzz) และจังหวะสะดุ้งตื่น (!)
+        const nextSleeping = isPackerSleeping({
+          hasCatalog: curHasCatalog,
+          simActive: curSimActive,
+          walking: ch.wp.length > 0,
+          done: ch.done,
+          need: ch.need,
+          lastActive: ch.lastActive,
+          now: t,
+        });
+        if (ch.sleeping && !nextSleeping) {
+          ch.wakeT = 1;
+        }
+        ch.sleeping = nextSleeping;
+        if (ch.sleeping && !reducedMotion) {
+          ch.zzzTimer = (ch.zzzTimer ?? 600) - dt;
+          if (ch.zzzTimer <= 0) {
+            ch.zzzTimer = 1150 + Math.random() * 550;
+            particles.push({
+              kind: 'zzz',
+              x: ch.x + 12 + (Math.random() - 0.5) * 3,
+              y: ch.y - 44,
+              vx: 7 + Math.random() * 4,
+              vy: -15 - Math.random() * 4,
+              size: 10.5 + Math.random() * 3,
+              color: ch.color,
+              life: 1900,
+              maxLife: 1900,
+              driftPhase: Math.random() * Math.PI * 2,
+            });
+          }
+        }
+
+        if (ch.wakeT > 0) ch.wakeT = Math.max(0, ch.wakeT - dt / 460);
         if (ch.turnPop > 0) ch.turnPop = Math.max(0, ch.turnPop - dt / 160);
         if (ch.pop > 0) {
           ch.pop = Math.max(0, ch.pop - dt / 1150);
@@ -1167,24 +1404,34 @@ function WarehouseScene({ packers, catalogByPacker, boxes, scanProgress }) {
         if (pt.kind === 'sparkle') pt.vy += (28 * dt) / 1000;
       }
 
-      renderScene(ctx, layout, chars, particles, zonesInData, w, H, t, reducedMotion);
+      renderScene(ctx, layout, chars, particles, liveZones, w, H, t, reducedMotion);
       raf = requestAnimationFrame(loop);
     };
     raf = requestAnimationFrame(loop);
     return () => cancelAnimationFrame(raf);
   }, [w, packers.length]);
 
+  const subtitle = simActive
+    ? 'โหมดจำลอง · กิลด์คลังยา Anin (ไม่บันทึกและไม่กระทบข้อมูลจริง)'
+    : !hasCatalog
+      ? 'กิลด์คลังยา Anin · พนักงานกำลังงีบพักรอใบเบิกสินค้า (Zzz)'
+      : 'กิลด์คลังยา Anin · อัปเดตตำแหน่งตามการสแกนแบบเรียลไทม์';
+
   return (
     <div ref={wrapRef} style={{ marginBottom: 24 }}>
-      <div style={{ display: 'flex', alignItems: 'baseline', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
-        <div style={{ fontFamily: 'system-ui', fontSize: 24, fontWeight: 700 }}>
-          👤 มุมมองพนักงาน
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', flexWrap: 'wrap', gap: 8, marginBottom: 8 }}>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 10, flexWrap: 'wrap' }}>
+          <div style={{ fontFamily: 'system-ui', fontSize: 24, fontWeight: 700 }}>
+            👤 มุมมองพนักงาน
+          </div>
+          <div style={{ fontFamily: 'system-ui', fontSize: 13, color: 'var(--mute)' }}>
+            {subtitle}
+          </div>
         </div>
-        <div style={{ fontFamily: 'system-ui', fontSize: 13, color: 'var(--mute)' }}>
-          กิลด์คลังยา Anin · อัปเดตตำแหน่งตามการสแกนแบบเรียลไทม์
-        </div>
+        {headerRight}
       </div>
-      <div style={{ border: '2px solid var(--line)', borderRadius: 14, overflow: 'hidden', boxShadow: '3px 3px 0 var(--line)', lineHeight: 0, background: '#ded6c3' }}>
+      {banner}
+      <div style={{ border: `2px solid ${simActive ? '#c9921e' : 'var(--line)'}`, borderRadius: 14, overflow: 'hidden', boxShadow: simActive ? '3px 3px 0 #b88424' : '3px 3px 0 var(--line)', lineHeight: 0, background: '#ded6c3', transition: 'border-color 0.2s ease, box-shadow 0.2s ease' }}>
         <canvas ref={canvasRef} style={{ width: '100%', height: H, display: 'block' }} />
       </div>
     </div>
@@ -1210,28 +1457,119 @@ function Doughnut({ pct, size = 130, stroke = 14, color }) {
   );
 }
 
+const SIM_BTN_BASE = {
+  fontFamily: 'system-ui, sans-serif',
+  fontSize: 12.5,
+  fontWeight: 700,
+  borderRadius: 9,
+  padding: '5px 11px',
+  cursor: 'pointer',
+  display: 'inline-flex',
+  alignItems: 'center',
+  gap: 5,
+  lineHeight: 1.2,
+  transition: 'transform 0.1s ease, opacity 0.15s ease',
+};
+
 export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PACKERS, scanProgress = {} }) {
-  const hasCatalog = Object.values(catalogByPacker).some(items => items.length > 0);
-  const activeRunsByPacker = Object.fromEntries(PACKERS.map(p => [p.code, new Set(picklistRunKeysOf(catalogByPacker[p.code] || []))]));
+  const [simState, setSimState] = useState(null);
+  const [simPaused, setSimPaused] = useState(false);
+  const [simRunSeq, setSimRunSeq] = useState(0);
+  const [sceneResetToken, setSceneResetToken] = useState(0);
+  const [autoExitNotice, setAutoExitNotice] = useState('');
+  const prevRealScanRef = useRef(scanProgress);
+
+  const simActive = Boolean(simState);
+
+  // ปิดโหมดจำลองอัตโนมัติทันทีที่มีการสแกนจริงจาก PDA หน้างานเข้ามา (กันเผลอเปิดค้างทับงานจริง)
+  useEffect(() => {
+    const prev = prevRealScanRef.current;
+    prevRealScanRef.current = scanProgress;
+    if (simState && hasNewLiveScan(prev, scanProgress)) {
+      setSimState(null);
+      setSimPaused(false);
+      setSceneResetToken((n) => n + 1);
+      setAutoExitNotice('พบการสแกนจริงจากหน้างาน — กลับสู่โหมดข้อมูลจริงอัตโนมัติแล้ว');
+    }
+  }, [scanProgress, simState]);
+
+  useEffect(() => {
+    if (!autoExitNotice) return undefined;
+    const timer = setTimeout(() => setAutoExitNotice(''), 6000);
+    return () => clearTimeout(timer);
+  }, [autoExitNotice]);
+
+  // ลูปสุ่มสแกนในโหมดจำลอง (100% ฝั่ง Client ในหน่วยความจำ · 0 Firestore)
+  useEffect(() => {
+    if (!simActive || simPaused || simState?.completed) return undefined;
+    let intervalId = null;
+    const initialBurstDelay = simState.stepCount === 0 ? 240 : 0;
+    const startTimer = setTimeout(() => {
+      if (simState.stepCount === 0) {
+        setSimState((prev) => (prev ? advanceSimulationState(prev, { burstPackers: 4 }) : prev));
+      }
+      intervalId = setInterval(() => {
+        setSimState((prev) => (prev ? advanceSimulationState(prev, { burstPackers: 2 }) : prev));
+      }, 1650);
+    }, initialBurstDelay);
+
+    return () => {
+      clearTimeout(startTimer);
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [simActive, simPaused, simState?.completed, simRunSeq]);
+
+  const handleStartSim = () => {
+    setAutoExitNotice('');
+    setSimPaused(false);
+    setSimState(createSimulationScenario(PACKERS));
+    setSimRunSeq((n) => n + 1);
+  };
+
+  const handleStopSim = () => {
+    setSimState(null);
+    setSimPaused(false);
+    setSceneResetToken((n) => n + 1);
+  };
+
+  const handleRestartSim = () => {
+    setSimPaused(false);
+    setSimState(createSimulationScenario(PACKERS));
+    setSimRunSeq((n) => n + 1);
+    setSceneResetToken((n) => n + 1);
+  };
+
+  const handleStepSimNow = () => {
+    setSimState((prev) => (prev ? advanceSimulationState(prev, { burstPackers: 3 }) : prev));
+  };
+
+  const effCatalogByPacker = simActive ? simState.catalogByPacker : catalogByPacker;
+  const effBoxes = simActive ? simState.boxes : boxes;
+  const effItemsByBox = simActive ? simState.itemsByBox : itemsByBox;
+  const effScanProgress = simActive ? simState.scanProgress : scanProgress;
+
+  const realHasCatalog = Object.values(catalogByPacker || {}).some(items => items.length > 0);
+  const hasCatalog = simActive || realHasCatalog;
+  const activeRunsByPacker = Object.fromEntries(PACKERS.map(p => [p.code, new Set(picklistRunKeysOf(effCatalogByPacker[p.code] || []))]));
 
   const packerStats = PACKERS.map((p, i) => {
-    const assigned = catalogByPacker[p.code] || [];
+    const assigned = effCatalogByPacker[p.code] || [];
     const activeRuns = activeRunsByPacker[p.code];
     const need = assigned.reduce((s, it) => s + (it.qty || 0), 0);
 
-    const myBoxes = boxes.filter(b =>
+    const myBoxes = effBoxes.filter(b =>
       b.packer?.code === p.code &&
       (b.status === 'closed' || b.status === 'exported' || b.status === 'received') &&
-      (itemsByBox[b.id] || []).some(item => activeRuns.has(effectivePicklistRunKey(b, item)))
+      (effItemsByBox[b.id] || []).some(item => activeRuns.has(effectivePicklistRunKey(b, item)))
     );
     const gotClosed = myBoxes.reduce((s, b) => {
-      const items = (itemsByBox[b.id] || []).filter(item => activeRuns.has(effectivePicklistRunKey(b, item)));
+      const items = (effItemsByBox[b.id] || []).filter(item => activeRuns.has(effectivePicklistRunKey(b, item)));
       return s + items.reduce((ss, it) => ss + (it.qty || it.got || 0), 0);
     }, 0);
-    const gotInProgress = Object.entries(scanProgress)
-      .filter(([boxId]) => boxes.find(b => b.id === boxId)?.packer?.code === p.code)
+    const gotInProgress = Object.entries(effScanProgress)
+      .filter(([boxId]) => effBoxes.find(b => b.id === boxId)?.packer?.code === p.code)
       .flatMap(([boxId, items]) => {
-        const box = boxes.find(candidate => candidate.id === boxId);
+        const box = effBoxes.find(candidate => candidate.id === boxId);
         return (items || []).filter(item => activeRuns.has(effectivePicklistRunKey(box, item)));
       })
       .reduce((s, it) => s + it.got, 0);
@@ -1251,6 +1589,7 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
       accentSoft: avatar.accentSoft,
       avatarSrc: avatar.src,
       sheetSrc: avatar.sheetSrc,
+      sleepSrc: avatar.sleepSrc,
       guildTitle: avatar.title,
       closedBoxes: myBoxes.length,
       skuCount: assigned.length,
@@ -1261,38 +1600,212 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
   const totalNeed = packerStats.reduce((s, p) => s + p.need, 0);
   const totalGot = packerStats.reduce((s, p) => s + p.got, 0);
   const totalPct = totalNeed > 0 ? totalGot / totalNeed : 0;
-  const currentClosedCount = boxes.filter(box => {
+  const currentClosedCount = effBoxes.filter(box => {
     if (!(box.status === 'closed' || box.status === 'exported')) return false;
     const activeRuns = activeRunsByPacker[box.packer?.code];
-    return activeRuns && (itemsByBox[box.id] || []).some(item => activeRuns.has(effectivePicklistRunKey(box, item)));
+    return activeRuns && (effItemsByBox[box.id] || []).some(item => activeRuns.has(effectivePicklistRunKey(box, item)));
   }).length;
+
+  const simHeaderTrigger = !simActive ? (
+    <button
+      type="button"
+      onClick={handleStartSim}
+      style={{
+        ...SIM_BTN_BASE,
+        background: 'linear-gradient(180deg, #fffaf0 0%, #f8ebd2 100%)',
+        color: '#5c3b10',
+        border: '1.5px solid #b88424',
+        boxShadow: '2px 2px 0 rgba(139, 100, 34, 0.25)',
+      }}
+    >
+      🧪 ทดลองจำลอง
+    </button>
+  ) : null;
+
+  const simBanner = simActive ? (
+    <div style={{
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      flexWrap: 'wrap',
+      gap: 10,
+      padding: '9px 14px',
+      marginBottom: 10,
+      borderRadius: 12,
+      background: 'linear-gradient(180deg, #fff9e6 0%, #fef0c7 100%)',
+      border: '1.5px solid #c9921e',
+      boxShadow: '2px 2px 0 rgba(184, 132, 36, 0.22)',
+      fontFamily: 'system-ui, sans-serif',
+    }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
+        <span style={{
+          background: '#c9921e',
+          color: '#fffdf7',
+          fontSize: 11.5,
+          fontWeight: 700,
+          padding: '2px 8px',
+          borderRadius: 999,
+        }}>
+          🧪 โหมดจำลอง
+        </span>
+        <span style={{ fontSize: 13, fontWeight: 600, color: '#5c3b10' }}>
+          {simState?.completed
+            ? '👑 จำลองครบ 100% ทุกคนแล้ว! กดเริ่มรอบใหม่เพื่อดูอีกครั้ง'
+            : simPaused
+              ? 'พักชั่วคราว · ข้อมูลทั้งหมดเป็นการจำลอง ไม่กระทบข้อมูลจริง'
+              : 'กำลังจำลองการสแกนและเดิน 8 เฟรม · ไม่กระทบข้อมูลจริง (หากมีสแกนจริงเข้าจะปิดอัตโนมัติ)'}
+        </span>
+      </div>
+
+      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+        {!simState?.completed && (
+          <button
+            type="button"
+            onClick={() => setSimPaused((p) => !p)}
+            style={{
+              ...SIM_BTN_BASE,
+              background: '#ffffff',
+              color: '#4a3210',
+              border: '1.5px solid #b88424',
+            }}
+          >
+            {simPaused ? '▶ เล่นต่อ' : '⏸ พัก'}
+          </button>
+        )}
+        <button
+          type="button"
+          onClick={handleStepSimNow}
+          disabled={Boolean(simState?.completed)}
+          style={{
+            ...SIM_BTN_BASE,
+            background: simState?.completed ? '#efe6cf' : '#fff3cd',
+            color: simState?.completed ? '#9b8662' : '#6e430c',
+            border: '1.5px solid #c9921e',
+            cursor: simState?.completed ? 'not-allowed' : 'pointer',
+            opacity: simState?.completed ? 0.65 : 1,
+          }}
+        >
+          ⚡ สแกนทันที
+        </button>
+        <button
+          type="button"
+          onClick={handleRestartSim}
+          style={{
+            ...SIM_BTN_BASE,
+            background: '#ffffff',
+            color: '#4a3210',
+            border: '1.5px solid #b88424',
+          }}
+        >
+          🔁 เริ่มรอบใหม่
+        </button>
+        <button
+          type="button"
+          onClick={handleStopSim}
+          style={{
+            ...SIM_BTN_BASE,
+            background: '#5c3b10',
+            color: '#fffdf7',
+            border: '1.5px solid #442b0a',
+          }}
+        >
+          ✕ ปิดจำลอง
+        </button>
+      </div>
+    </div>
+  ) : autoExitNotice ? (
+    <div style={{
+      display: 'flex',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      gap: 10,
+      padding: '8px 14px',
+      marginBottom: 10,
+      borderRadius: 10,
+      background: '#ebf7ec',
+      border: '1.5px solid #4f8a3e',
+      color: '#1f4f1c',
+      fontFamily: 'system-ui, sans-serif',
+      fontSize: 13,
+      fontWeight: 600,
+    }}>
+      <span>✓ {autoExitNotice}</span>
+      <button
+        type="button"
+        onClick={() => setAutoExitNotice('')}
+        style={{ background: 'transparent', border: 'none', color: '#1f4f1c', cursor: 'pointer', fontWeight: 700, fontSize: 13 }}
+      >
+        ✕
+      </button>
+    </div>
+  ) : null;
 
   return (
     <div className="frame" style={{ padding: 24 }}>
       {/* big real-time counter */}
       <div style={{ textAlign: 'center', marginBottom: 24, padding: '16px 0', borderBottom: '2px dashed var(--line)' }}>
         <div style={{ fontFamily: 'system-ui', fontSize: 56, fontWeight: 700, lineHeight: 1 }}>
-          <span style={{ color: 'var(--accent)' }}>{totalGot}</span>
+          <span style={{ color: simActive ? '#c9921e' : 'var(--accent)' }}>{totalGot}</span>
           <span style={{ color: 'var(--mute)', fontSize: 32 }}> / {totalNeed} ชิ้น</span>
         </div>
         <div style={{ fontFamily: 'system-ui', fontSize: 15, color: 'var(--mute)', marginTop: 4 }}>
-          แพ็คกิ้งรอบนี้ · {Math.round(totalPct * 100)}% เสร็จแล้ว · {currentClosedCount} ลังปิดแล้ว
+          {simActive ? '🧪 โหมดจำลอง · ' : 'แพ็คกิ้งรอบนี้ · '}
+          {Math.round(totalPct * 100)}% เสร็จแล้ว · {currentClosedCount} ลังปิดแล้ว
         </div>
       </div>
 
-      {/* มุมมองคลังจำลอง 2D Chibi Fantasy (ผังจริง) */}
-      {hasCatalog && (
-        <WarehouseScene packers={packerStats} catalogByPacker={catalogByPacker} boxes={boxes} scanProgress={scanProgress} />
-      )}
+      {/* มุมมองคลังจำลอง 2D Chibi Fantasy (แสดงตลอดเวลา — ถ้ายังไม่มี Picklist ตัวละครจะนั่งหลับ Zzz รออยู่) */}
+      <WarehouseScene
+        packers={packerStats}
+        catalogByPacker={effCatalogByPacker}
+        boxes={effBoxes}
+        scanProgress={effScanProgress}
+        hasCatalog={hasCatalog}
+        simActive={simActive}
+        sceneResetToken={sceneResetToken}
+        headerRight={simHeaderTrigger}
+        banner={simBanner}
+      />
 
       {/* summary row */}
-      <div style={{ display: 'flex', alignItems: 'center', gap: 20, marginBottom: 20, flexWrap: 'wrap' }}>
+      <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 20, flexWrap: 'wrap' }}>
         <div style={{ fontFamily: 'system-ui', fontSize: 26, fontWeight: 700 }}>📦 ภาพรวมรายคน</div>
+        {simActive && (
+          <span style={{
+            fontFamily: 'system-ui',
+            fontSize: 12,
+            fontWeight: 700,
+            color: '#6e430c',
+            background: '#fef0c7',
+            border: '1px solid #d49b2a',
+            borderRadius: 999,
+            padding: '2px 10px',
+          }}>
+            ข้อมูลจำลอง
+          </span>
+        )}
       </div>
 
       {!hasCatalog ? (
-        <div style={{ textAlign: 'center', padding: '40px 0', fontFamily: 'system-ui', fontSize: 16, color: 'var(--mute)' }}>
-          ยังไม่มีข้อมูล · กรุณานำเข้ารายการเบิกสินค้าและกด 🔀 สุ่มใหม่ก่อน
+        <div style={{ textAlign: 'center', padding: '28px 0 36px', fontFamily: 'system-ui', fontSize: 16, color: 'var(--mute)' }}>
+          <div>ยังไม่มีข้อมูลใบเบิกสินค้า · กรุณานำเข้ารายการเบิกสินค้าและกด 🔀 สุ่มใหม่ก่อน</div>
+          <div style={{ marginTop: 14 }}>
+            <button
+              type="button"
+              onClick={handleStartSim}
+              style={{
+                ...SIM_BTN_BASE,
+                fontSize: 14,
+                padding: '8px 16px',
+                background: 'linear-gradient(180deg, #fffaf0 0%, #f8ebd2 100%)',
+                color: '#5c3b10',
+                border: '1.5px solid #b88424',
+                boxShadow: '2px 2px 0 rgba(139, 100, 34, 0.25)',
+              }}
+            >
+              🧪 กดปลุกและทดลองจำลองการเดิน
+            </button>
+          </div>
         </div>
       ) : (
         <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))', gap: 16 }}>

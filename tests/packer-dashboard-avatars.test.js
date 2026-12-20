@@ -5,20 +5,28 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import {
   ALL_CHIBI_SHEET_SRCS,
+  ALL_CHIBI_SLEEP_SRCS,
   ALL_CHIBI_SRCS,
   CHIBI_SPRITE_METRICS,
   DEFAULT_AVATAR_SRC,
   DEFAULT_SHEET_SRC,
+  DEFAULT_SLEEP_SRC,
   PACKER_AVATARS,
   PACKER_COLORS,
+  SIM_RUN_ID,
+  SLEEP_IDLE_MS,
+  advanceSimulationState,
   computeChibiSpriteRect,
   computeOutsideZoneSlotOffset,
   computeWalkSpeed,
   computeWalkStepIntervalMs,
+  createSimulationScenario,
   getPackerAvatar,
+  hasNewLiveScan,
   inspectSpriteSheetGrid,
   isFootstepContactBeat,
   isPackerComplete,
+  isPackerSleeping,
   resolveNamePillLayout,
   selectSpriteFrameCoord,
   selectSpriteFrameSlot,
@@ -28,32 +36,36 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(__dirname, '..');
 const PUBLIC_DIR = path.join(REPO_ROOT, 'public');
 
-test('all 6 current packers have distinct colors, titles, portrait and walk sheet paths', () => {
+test('all 6 current packers have distinct colors, titles, portrait, walk sheet and sleep paths', () => {
   const codes = ['EMP-01', 'EMP-02', 'EMP-03', 'EMP-04', 'EMP-05', 'EMP-06'];
   const colors = new Set();
   const srcs = new Set();
   const sheets = new Set();
+  const sleeps = new Set();
 
   codes.forEach((code, idx) => {
     const avatar = getPackerAvatar(code, idx);
     assert.equal(avatar.isFallback, false);
     assert.equal(avatar.src, `/characters/chibi/${code.toLowerCase()}.png`);
     assert.equal(avatar.sheetSrc, `/characters/chibi/sheets/${code.toLowerCase()}.png`);
+    assert.equal(avatar.sleepSrc, `/characters/chibi/sleep/${code.toLowerCase()}.png`);
     assert.match(avatar.color, /^#[0-9a-f]{6}$/i);
     assert.match(avatar.accentSoft, /^#[0-9a-f]{6}$/i);
     assert.ok(avatar.title.length > 0);
     colors.add(avatar.color);
     srcs.add(avatar.src);
     sheets.add(avatar.sheetSrc);
+    sleeps.add(avatar.sleepSrc);
   });
 
   assert.equal(colors.size, 6, 'all 6 packers must have distinct colors');
   assert.equal(srcs.size, 6, 'all 6 packers must have distinct sprite paths');
   assert.equal(sheets.size, 6, 'all 6 packers must have distinct walk sheet paths');
+  assert.equal(sleeps.size, 6, 'all 6 packers must have distinct sleep pose paths');
   assert.equal(Object.keys(PACKER_AVATARS).length, 6);
 });
 
-test('future packers (EMP-07+) gracefully fall back to apprentice portrait & walk sheet', () => {
+test('future packers (EMP-07+) gracefully fall back to apprentice portrait, walk sheet & sleep pose', () => {
   const emp7 = getPackerAvatar('EMP-07', 6);
   const emp8 = getPackerAvatar('EMP-08', 7);
   const emp9 = getPackerAvatar('EMP-09', 8);
@@ -63,6 +75,7 @@ test('future packers (EMP-07+) gracefully fall back to apprentice portrait & wal
     assert.equal(avatar.isFallback, true);
     assert.equal(avatar.src, DEFAULT_AVATAR_SRC);
     assert.equal(avatar.sheetSrc, DEFAULT_SHEET_SRC);
+    assert.equal(avatar.sleepSrc, DEFAULT_SLEEP_SRC);
     assert.match(avatar.color, /^#[0-9a-f]{6}$/i);
   });
 
@@ -213,8 +226,94 @@ test('all chibi portrait PNGs (256x256) and walk sprite sheets (768x256, 2048x25
     assert.equal(buf.readUInt32BE(20), 512, `${code} walk sheet height should be 512 (Front + Back rows)`);
   }
 
+  assert.equal(ALL_CHIBI_SLEEP_SRCS.length, 7);
+  for (const sleepSrc of ALL_CHIBI_SLEEP_SRCS) {
+    const filePath = path.join(PUBLIC_DIR, sleepSrc.replace(/^\/+/, ''));
+    assert.ok(fs.existsSync(filePath), `Missing sleeping pose asset: ${filePath}`);
+    const buf = fs.readFileSync(filePath);
+    assert.ok(buf.subarray(0, 8).equals(PNG_SIG), `Invalid PNG signature: ${sleepSrc}`);
+    assert.equal(buf.readUInt32BE(16), CHIBI_SPRITE_METRICS.canvasSize, `${sleepSrc} width should be 256`);
+    assert.equal(buf.readUInt32BE(20), CHIBI_SPRITE_METRICS.canvasSize, `${sleepSrc} height should be 256`);
+    assert.equal(buf[25], 6, `${sleepSrc} must be RGBA (colorType 6)`);
+  }
+
   for (const legacyDir of ['emp-01', 'emp-02', 'emp-03', 'lack']) {
     const legacyPath = path.join(PUBLIC_DIR, 'characters', legacyDir);
     assert.equal(fs.existsSync(legacyPath), false, `Legacy pixel folder should be deleted: ${legacyDir}`);
   }
+});
+
+test('isPackerSleeping enforces empty-picklist sleep, 3-min idle nap, and stays awake while walking/simulating/100% done', () => {
+  const t0 = 10_000;
+  // No picklist → everyone sleeps
+  assert.equal(isPackerSleeping({ hasCatalog: false, simActive: false, walking: false, done: false, need: 0, lastActive: t0, now: t0 }), true);
+  // Simulation active → always awake
+  assert.equal(isPackerSleeping({ hasCatalog: false, simActive: true, walking: false, done: false, need: 10, lastActive: t0, now: t0 + SLEEP_IDLE_MS * 2 }), false);
+  // Walking → always awake
+  assert.equal(isPackerSleeping({ hasCatalog: true, simActive: false, walking: true, done: false, need: 10, lastActive: t0, now: t0 + SLEEP_IDLE_MS * 2 }), false);
+  // Completed 100% → stands proudly with golden crown, does not sleep
+  assert.equal(isPackerSleeping({ hasCatalog: true, simActive: false, walking: false, done: true, need: 10, lastActive: t0, now: t0 + SLEEP_IDLE_MS * 2 }), false);
+  // Picklist exists, assigned 0 items → sleeps
+  assert.equal(isPackerSleeping({ hasCatalog: true, simActive: false, walking: false, done: false, need: 0, lastActive: t0, now: t0 + 1000 }), true);
+  // Picklist exists, active < 3 minutes → awake; >= 3 minutes → nods off
+  assert.equal(isPackerSleeping({ hasCatalog: true, simActive: false, walking: false, done: false, need: 10, lastActive: t0, now: t0 + SLEEP_IDLE_MS - 1 }), false);
+  assert.equal(isPackerSleeping({ hasCatalog: true, simActive: false, walking: false, done: false, need: 10, lastActive: t0, now: t0 + SLEEP_IDLE_MS }), true);
+
+  // Seated sleeping rect lowers headTop below standing headTop so name pill hugs sleeping hat
+  const standingRect = computeChibiSpriteRect(100, 200, 76, CHIBI_SPRITE_METRICS, { sleeping: false });
+  const sleepingRect = computeChibiSpriteRect(100, 200, 76, CHIBI_SPRITE_METRICS, { sleeping: true });
+  assert.ok(sleepingRect.headTop > standingRect.headTop, 'sleeping headTop should sit lower than standing headTop');
+});
+
+test('hasNewLiveScan detects real scan increments and ignores unchanged or cleared progress', () => {
+  const empty = {};
+  const box1At1 = { 'BOX-1': [{ sku: 'SKU-A', got: 1 }] };
+  const box1At2 = { 'BOX-1': [{ sku: 'SKU-A', got: 2 }] };
+  const box1PlusBox2 = { 'BOX-1': [{ sku: 'SKU-A', got: 2 }], 'BOX-2': [{ sku: 'SKU-B', got: 1 }] };
+
+  assert.equal(hasNewLiveScan(empty, empty), false);
+  assert.equal(hasNewLiveScan(empty, { 'BOX-1': [{ sku: 'SKU-A', got: 0 }] }), false);
+  assert.equal(hasNewLiveScan(empty, box1At1), true);
+  assert.equal(hasNewLiveScan(box1At1, box1At1), false);
+  assert.equal(hasNewLiveScan(box1At1, box1At2), true);
+  assert.equal(hasNewLiveScan(box1At2, box1PlusBox2), true);
+  assert.equal(hasNewLiveScan(box1At2, empty), false);
+});
+
+test('createSimulationScenario and advanceSimulationState progress cleanly to 100% completion across indoor and outdoor zones', () => {
+  const packers = [
+    { code: 'EMP-01', name: 'มุก' },
+    { code: 'EMP-02', name: 'แล็ค' },
+    { code: 'EMP-03', name: 'พี' },
+    { code: 'EMP-04', name: 'ตั๋ง' },
+    { code: 'EMP-05', name: 'กิฟ' },
+    { code: 'EMP-06', name: 'อาย' },
+  ];
+  let sim = createSimulationScenario(packers);
+  assert.equal(sim.boxes.length, 6);
+  assert.equal(sim.totalNeed, 60);
+  assert.equal(sim.totalGot, 0);
+  assert.equal(sim.completed, false);
+
+  const allLocations = Object.values(sim.catalogByPacker).flat().map((it) => it.location);
+  assert.ok(allLocations.includes('COOL'), 'simulation should include COOL outdoor zone');
+  assert.ok(allLocations.some((loc) => /^[B-K]8/.test(loc)), 'simulation should include deep Bay 8 shelves for North Back-view walking');
+  assert.ok(Object.values(sim.catalogByPacker).flat().every((it) => it.picklistRunId === SIM_RUN_ID));
+
+  let steps = 0;
+  let rngTick = 0;
+  const deterministicRng = () => {
+    rngTick = (rngTick + 1) % 7;
+    return rngTick / 7;
+  };
+  while (!sim.completed && steps < 100) {
+    const prevGot = sim.totalGot;
+    sim = advanceSimulationState(sim, { burstPackers: 2, rng: deterministicRng });
+    assert.ok(sim.totalGot > prevGot, 'each active simulation step must increase totalGot');
+    steps++;
+  }
+  assert.equal(sim.completed, true);
+  assert.equal(sim.totalGot, sim.totalNeed);
+  // Once completed, further advances are a clean no-op
+  assert.strictEqual(advanceSimulationState(sim), sim);
 });
