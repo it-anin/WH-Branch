@@ -10,10 +10,10 @@ description: Use when touching src/screens/PackerDashboard.jsx or src/packerAvat
 
 ---
 ## PackerDashboard — Logic สำคัญ
-- แสดง real-time counter ใหญ่: `totalGot / totalNeed ชิ้น`
+- ส่วนหัวแสดง **ป้ายตราเกียรติยศกิลด์ (Guild Ribbon Crest)** ผ่าน `resolveDashboardBranchBanner` อ้างอิงจาก `catalogMeta` (`Picklist_SRC` → `SRC · สาขาชากค้อ`, `Picklist_KKL_เบิกด่วน` → ป้าย `⚡ เบิกด่วน : KKL สาขาเก้ากิโล` คู่ข้าง ๆ หรือเป็นป้ายหลักเมื่อมีเฉพาะเบิกด่วน) พร้อมแคปซูล `📦 ปิดแล้ว X ลัง` และ `✨ สำเร็จแล้ว Y%` (แทนตัวเลข `totalGot / totalNeed ชิ้น` เดิม)
 - `totalGot` = closed boxes (จาก `itemsByBox`) + in-progress (จาก `scanProgress`) ต่อ packer **เฉพาะ `picklistRunId` ที่อยู่ใน assignment ปัจจุบัน**; ลังรอบเก่าไม่ถูกรวมใน Dashboard รอบใหม่
 - `scanProgress` ข้าม-reference กับ `boxes` เพื่อหา packer ของแต่ละ in-progress box
-- Props: `catalogByPacker, boxes, itemsByBox, PACKERS, scanProgress`
+- Props: `catalogByPacker, catalogMeta, boxes, itemsByBox, PACKERS, scanProgress`
 - การ์ด **📦 ภาพรวมรายคน**: แสดงเหรียญพาร์ชเมนต์ Chibi (`88×88px`) ด้านบนเหนือชื่อ + รหัส + `Doughnut` `%` + ยอดชิ้น + mini progress bar · เมื่อ `isPackerComplete(need, got)` เป็นจริง จะขึ้นแบดจ์ **`👑 ครบแล้ว!`** และกรอบทองละมุน
 
 ### WarehouseScene — มุมมองคลังจำลอง 2D Chibi Fantasy (อ่านอย่างเดียว ไม่แตะ flow)

@@ -1623,6 +1623,7 @@ export default function App() {
             </div>
             <PackerDashboard
               catalogByPacker={catalogByPacker}
+              catalogMeta={catalogMeta}
               boxes={boxes}
               itemsByBox={itemsByBox}
               PACKERS={PACKERS}

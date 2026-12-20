@@ -4,6 +4,7 @@
 //   - 768×256  (3 cols × 1 row): 3-frame puppet sheet [idle, stride_A, stride_B] → เล่นวน 4 จังหวะ [1,0,2,0]
 //   - 2048×256 (8 cols × 1 row): 8-frame front walk sheet [0..7] → เล่น 12–16 FPS
 //   - 2048×512 (8 cols × 2 rows): 2-direction 8-frame sheet (row 0 = front 0..7, row 1 = back 0..7)
+import { branchLabel } from './branches.js';
 
 export const PACKER_COLORS = [
   '#e8692b', // EMP-01 มุก — Amber Orange
@@ -512,5 +513,96 @@ export function advanceSimulationState(simState, { burstPackers = 2, rng = Math.
     stepCount: (simState.stepCount || 0) + 1,
     totalGot: nextTotalGot,
     completed: nextTotalGot >= simState.totalNeed,
+  };
+}
+
+/**
+ * สรุปข้อมูลป้ายสาขาบนหัว Dashboard (Guild Ribbon Crest) จาก catalogMeta + catalogByPacker
+ * รองรับครบทั้ง: ปกติ (Picklist_SRC), ปกติ+เบิกด่วน, เบิกด่วนล้วน, แพ็คครบ 100%, ไม่มีรหัสสาขา, ว่าง, และโหมดจำลอง
+ */
+export function resolveDashboardBranchBanner({
+  catalogMeta = null,
+  catalogByPacker = null,
+  simActive = false,
+  totalNeed = 0,
+  totalGot = 0,
+} = {}) {
+  if (simActive) {
+    return {
+      mode: 'sim',
+      prefix: '🧪 โหมดจำลอง',
+      branchCode: 'DEMO',
+      branchName: 'สาขาจำลอง',
+      metaText: 'ข้อมูลจำลองในเครื่อง · ไม่กระทบงานจริง',
+      urgent: null,
+    };
+  }
+
+  const allAssigned = Object.values(catalogByPacker || {}).flat();
+  const hasNormalItems = allAssigned.some((it) => it && !it.urgent);
+  const urgentItems = allAssigned.filter((it) => Boolean(it?.urgent));
+  const hasUrgentItems = urgentItems.length > 0;
+
+  const normalMetaExists = Boolean(
+    catalogMeta && (catalogMeta.branch || catalogMeta.fileName || catalogMeta.fileDate || catalogMeta.picklistRunId)
+  );
+  const urgentMeta = catalogMeta?.urgent || null;
+
+  const hasNormal = hasNormalItems || normalMetaExists;
+  const hasUrgent = hasUrgentItems || Boolean(urgentMeta);
+  const isComplete = Number(totalNeed) > 0 && Number(totalGot) >= Number(totalNeed);
+
+  if (!hasNormal && !hasUrgent) {
+    return {
+      mode: 'empty',
+      prefix: '⏳ สถานะ',
+      branchCode: null,
+      branchName: 'รออัปโหลดไฟล์ Picklist',
+      metaText: 'ไปที่แท็บรายการเบิกสินค้าเพื่ออัปโหลด Picklist',
+      urgent: null,
+    };
+  }
+
+  let urgentInfo = null;
+  if (hasUrgent) {
+    const urgentItemBranches = [
+      ...new Set(urgentItems.map((it) => String(it?.branch || '').trim().toUpperCase()).filter(Boolean)),
+    ];
+    const urgentCode = String(
+      urgentMeta?.branch || (urgentItemBranches.length === 1 ? urgentItemBranches[0] : '')
+    ).trim().toUpperCase() || null;
+    const urgentFile = urgentMeta?.fileName || (urgentCode ? `Picklist_${urgentCode}_เบิกด่วน` : 'Picklist_เบิกด่วน');
+    urgentInfo = {
+      code: urgentCode,
+      name: urgentCode ? branchLabel(urgentCode) : 'ไม่ระบุรหัสสาขา',
+      fileName: urgentFile,
+      fileDate: urgentMeta?.fileDate || '',
+    };
+  }
+
+  // กรณีมีเฉพาะไฟล์เบิกด่วน (ไม่มี Picklist ปกติ) → ยกเบิกด่วนขึ้นเป็นป้ายหลักเลย
+  if (!hasNormal && urgentInfo) {
+    return {
+      mode: isComplete ? 'done' : 'urgent_only',
+      prefix: isComplete ? '👑 แพ็คครบแล้ว' : '⚡ เบิกด่วน',
+      branchCode: urgentInfo.code,
+      branchName: urgentInfo.name,
+      metaText: [urgentInfo.fileName, urgentInfo.fileDate].filter(Boolean).join(' · '),
+      urgent: null,
+    };
+  }
+
+  const normalCode = String(catalogMeta?.branch || '').trim().toUpperCase() || null;
+  const normalName = normalCode ? branchLabel(normalCode) : 'ไม่ระบุรหัสสาขา';
+  const normalFile = catalogMeta?.fileName || (normalCode ? `Picklist_${normalCode}` : 'Picklist');
+  const normalDate = catalogMeta?.fileDate || '';
+
+  return {
+    mode: isComplete ? 'done' : (normalCode ? 'normal' : 'unlabeled'),
+    prefix: isComplete ? '👑 แพ็คครบแล้ว' : '🏪 กำลังแพ็ค',
+    branchCode: normalCode,
+    branchName: normalName,
+    metaText: [normalFile, normalDate].filter(Boolean).join(' · '),
+    urgent: urgentInfo,
   };
 }

@@ -31,6 +31,7 @@ import {
   isFootstepContactBeat,
   isPackerComplete,
   isPackerSleeping,
+  resolveDashboardBranchBanner,
   resolveNamePillLayout,
   selectPackFrameIndex,
   selectSpriteFrameCoord,
@@ -355,4 +356,101 @@ test('createSimulationScenario and advanceSimulationState progress cleanly to 10
   assert.equal(sim.totalGot, sim.totalNeed);
   // Once completed, further advances are a clean no-op
   assert.strictEqual(advanceSimulationState(sim), sim);
+});
+
+test('resolveDashboardBranchBanner resolves normal, mixed urgent, urgent-only, 100% done, unlabeled, empty and sim states', () => {
+  // 1. Empty (no Picklist)
+  const empty = resolveDashboardBranchBanner({ catalogMeta: null, catalogByPacker: {}, simActive: false, totalNeed: 0, totalGot: 0 });
+  assert.equal(empty.mode, 'empty');
+  assert.equal(empty.branchCode, null);
+  assert.equal(empty.urgent, null);
+
+  // 2. Simulation mode overrides real metadata
+  const sim = resolveDashboardBranchBanner({
+    catalogMeta: { branch: 'SRC', fileName: 'Picklist_SRC', fileDate: '20/12/2026' },
+    catalogByPacker: { 'EMP-01': [{ sku: 'A', qty: 2 }] },
+    simActive: true,
+    totalNeed: 60,
+    totalGot: 30,
+  });
+  assert.equal(sim.mode, 'sim');
+  assert.equal(sim.branchCode, 'DEMO');
+  assert.equal(sim.urgent, null);
+
+  // 3. Normal Picklist_SRC
+  const normal = resolveDashboardBranchBanner({
+    catalogMeta: { branch: 'SRC', fileName: 'Picklist_SRC', fileDate: '20/12/2026' },
+    catalogByPacker: { 'EMP-01': [{ sku: 'A', qty: 10 }] },
+    simActive: false,
+    totalNeed: 10,
+    totalGot: 4,
+  });
+  assert.equal(normal.mode, 'normal');
+  assert.equal(normal.branchCode, 'SRC');
+  assert.equal(normal.branchName, 'สาขาชากค้อ');
+  assert.equal(normal.metaText, 'Picklist_SRC · 20/12/2026');
+  assert.equal(normal.urgent, null);
+
+  // 4. Normal SRC + Urgent KKL paired
+  const mixed = resolveDashboardBranchBanner({
+    catalogMeta: {
+      branch: 'SRC',
+      fileName: 'Picklist_SRC',
+      fileDate: '20/12/2026',
+      urgent: { branch: 'KKL', fileName: 'Picklist_KKL_เบิกด่วน', fileDate: '20/12/2026' },
+    },
+    catalogByPacker: {
+      'EMP-01': [{ sku: 'A', qty: 10 }],
+      'EMP-02': [{ sku: 'B', qty: 5, urgent: true, branch: 'KKL' }],
+    },
+    simActive: false,
+    totalNeed: 15,
+    totalGot: 8,
+  });
+  assert.equal(mixed.mode, 'normal');
+  assert.equal(mixed.branchCode, 'SRC');
+  assert.equal(mixed.branchName, 'สาขาชากค้อ');
+  assert.deepEqual(mixed.urgent, {
+    code: 'KKL',
+    name: 'สาขาเก้ากิโล',
+    fileName: 'Picklist_KKL_เบิกด่วน',
+    fileDate: '20/12/2026',
+  });
+
+  // 5. Urgent-only KKL (normal cleared) → promoted to main crest
+  const urgentOnly = resolveDashboardBranchBanner({
+    catalogMeta: { urgent: { branch: 'KKL', fileName: 'Picklist_KKL_เบิกด่วน', fileDate: '20/12/2026' } },
+    catalogByPacker: { 'EMP-02': [{ sku: 'B', qty: 5, urgent: true, branch: 'KKL' }] },
+    simActive: false,
+    totalNeed: 5,
+    totalGot: 2,
+  });
+  assert.equal(urgentOnly.mode, 'urgent_only');
+  assert.equal(urgentOnly.branchCode, 'KKL');
+  assert.equal(urgentOnly.branchName, 'สาขาเก้ากิโล');
+  assert.equal(urgentOnly.urgent, null);
+
+  // 6. 100% Complete SSS
+  const done = resolveDashboardBranchBanner({
+    catalogMeta: { branch: 'SSS', fileName: 'Picklist_SSS', fileDate: '20/12/2026' },
+    catalogByPacker: { 'EMP-01': [{ sku: 'A', qty: 10 }] },
+    simActive: false,
+    totalNeed: 10,
+    totalGot: 10,
+  });
+  assert.equal(done.mode, 'done');
+  assert.equal(done.branchCode, 'SSS');
+  assert.equal(done.branchName, 'สาขาสวนเสือศรีราชา');
+
+  // 7. Normal file uploaded without branch suffix
+  const unlabeled = resolveDashboardBranchBanner({
+    catalogMeta: { branch: null, fileName: 'Picklist', fileDate: '20/12/2026' },
+    catalogByPacker: { 'EMP-01': [{ sku: 'A', qty: 5 }] },
+    simActive: false,
+    totalNeed: 5,
+    totalGot: 1,
+  });
+  assert.equal(unlabeled.mode, 'unlabeled');
+  assert.equal(unlabeled.branchCode, null);
+  assert.equal(unlabeled.branchName, 'ไม่ระบุรหัสสาขา');
 });

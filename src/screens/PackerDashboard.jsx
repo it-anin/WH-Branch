@@ -24,6 +24,7 @@ import {
   isFootstepContactBeat,
   isPackerComplete,
   isPackerSleeping,
+  resolveDashboardBranchBanner,
   resolveNamePillLayout,
   selectPackFrameIndex,
   selectSpriteFrameCoord,
@@ -1507,7 +1508,7 @@ const SIM_BTN_BASE = {
   transition: 'transform 0.1s ease, opacity 0.15s ease',
 };
 
-export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PACKERS, scanProgress = {} }) {
+export default function PackerDashboard({ catalogByPacker, catalogMeta = null, boxes, itemsByBox, PACKERS, scanProgress = {} }) {
   const [simState, setSimState] = useState(null);
   const [simPaused, setSimPaused] = useState(false);
   const [simRunSeq, setSimRunSeq] = useState(0);
@@ -1777,17 +1778,138 @@ export default function PackerDashboard({ catalogByPacker, boxes, itemsByBox, PA
     </div>
   ) : null;
 
+  const branchBanner = resolveDashboardBranchBanner({
+    catalogMeta,
+    catalogByPacker: effCatalogByPacker,
+    simActive,
+    totalNeed,
+    totalGot,
+  });
+
+  const CREST_TONES = {
+    empty: { accent: '#888275', soft: '#ece7db', badgeBg: '#787166', badgeText: '#ffffff', frameBorder: '#8b6f4e', ribbonText: '#7a5c32' },
+    sim: { accent: '#c9921e', soft: '#fef3d1', badgeBg: '#c9921e', badgeText: '#fffdf7', frameBorder: '#c9921e', ribbonText: '#8a5d0e' },
+    urgent_only: { accent: '#c94a3a', soft: '#fde6e2', badgeBg: '#c94a3a', badgeText: '#ffffff', frameBorder: '#c94a3a', ribbonText: '#9b2517' },
+    done: { accent: '#5c8a3a', soft: '#e7f4dd', badgeBg: '#5c8a3a', badgeText: '#ffffff', frameBorder: '#b88424', ribbonText: '#7a5410' },
+    unlabeled: { accent: '#b88424', soft: '#fef3d1', badgeBg: '#b88424', badgeText: '#ffffff', frameBorder: '#b88424', ribbonText: '#7a5c32' },
+    normal: { accent: '#e8692b', soft: '#fde8da', badgeBg: '#e8692b', badgeText: '#ffffff', frameBorder: '#8b6f4e', ribbonText: '#7a5c32' },
+  };
+  const crestTone = CREST_TONES[branchBanner.mode] || CREST_TONES.normal;
+
   return (
     <div className="frame" style={{ padding: 24 }}>
-      {/* big real-time counter */}
-      <div style={{ textAlign: 'center', marginBottom: 24, padding: '16px 0', borderBottom: '2px dashed var(--line)' }}>
-        <div style={{ fontFamily: 'system-ui', fontSize: 56, fontWeight: 700, lineHeight: 1 }}>
-          <span style={{ color: simActive ? '#c9921e' : 'var(--accent)' }}>{totalGot}</span>
-          <span style={{ color: 'var(--mute)', fontSize: 32 }}> / {totalNeed} ชิ้น</span>
-        </div>
-        <div style={{ fontFamily: 'system-ui', fontSize: 15, color: 'var(--mute)', marginTop: 4 }}>
-          {simActive ? '🧪 โหมดจำลอง · ' : 'แพ็คกิ้งรอบนี้ · '}
-          {Math.round(totalPct * 100)}% เสร็จแล้ว · {currentClosedCount} ลังปิดแล้ว
+      {/* ป้ายตราเกียรติยศกิลด์แสดงสาขาที่กำลังแพ็ค (Guild Ribbon Crest — แบบที่ 2) */}
+      <div style={{ textAlign: 'center', marginBottom: 24, padding: '6px 0 20px', borderBottom: '2px dashed var(--line)' }}>
+        <div style={{
+          display: 'inline-flex',
+          flexDirection: 'column',
+          alignItems: 'center',
+          gap: 10,
+          maxWidth: '100%',
+          background: 'linear-gradient(180deg, #fffdf6 0%, #f7eed8 100%)',
+          border: `2px solid ${crestTone.frameBorder}`,
+          borderRadius: 18,
+          padding: '14px 28px',
+          boxShadow: `0 3px 0 ${crestTone.frameBorder}, inset 0 1px 0 #ffffff`,
+          transition: 'border-color 0.2s ease, box-shadow 0.2s ease',
+        }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
+            <span style={{
+              fontFamily: 'system-ui',
+              fontSize: 13,
+              fontWeight: 700,
+              color: crestTone.ribbonText,
+              letterSpacing: '0.3px',
+            }}>
+              ✦ {branchBanner.prefix} ✦
+            </span>
+            {branchBanner.urgent && (
+              <span style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                background: '#fde6e2',
+                color: '#9b2517',
+                border: '1.5px solid #c94a3a',
+                borderRadius: 999,
+                padding: '2px 10px',
+                fontFamily: 'system-ui',
+                fontSize: 12,
+                fontWeight: 700,
+                whiteSpace: 'nowrap',
+              }}>
+                <span>⚡ เบิกด่วน :</span>
+                {branchBanner.urgent.code && (
+                  <span style={{
+                    fontFamily: '"JetBrains Mono", monospace',
+                    background: '#c94a3a',
+                    color: '#ffffff',
+                    padding: '1px 6px',
+                    borderRadius: 5,
+                    fontSize: 12,
+                    fontWeight: 800,
+                  }}>
+                    {branchBanner.urgent.code}
+                  </span>
+                )}
+                <span>{branchBanner.urgent.name}</span>
+              </span>
+            )}
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 10, flexWrap: 'wrap' }}>
+            {branchBanner.branchCode && (
+              <span style={{
+                fontFamily: '"JetBrains Mono", monospace',
+                background: crestTone.badgeBg,
+                color: crestTone.badgeText,
+                fontSize: 20,
+                fontWeight: 800,
+                padding: '3px 12px',
+                borderRadius: 10,
+                border: '1.5px solid var(--line)',
+                boxShadow: '2px 2px 0 var(--line)',
+                letterSpacing: '0.5px',
+              }}>
+                {branchBanner.branchCode}
+              </span>
+            )}
+            <span style={{ fontFamily: 'system-ui', fontSize: 26, fontWeight: 800, color: '#2b1e10', lineHeight: 1.15 }}>
+              {branchBanner.branchName}
+            </span>
+          </div>
+
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, flexWrap: 'wrap', marginTop: 2 }}>
+            <span style={{
+              background: '#ffffff',
+              border: '1.5px solid #8b6f4e',
+              borderRadius: 999,
+              padding: '4px 14px',
+              fontFamily: 'system-ui',
+              fontSize: 14,
+              fontWeight: 700,
+              color: '#3d2b14',
+            }}>
+              📦 ปิดแล้ว <strong>{currentClosedCount}</strong> ลัง
+            </span>
+            <span style={{
+              background: crestTone.soft,
+              border: `1.5px solid ${crestTone.accent}`,
+              borderRadius: 999,
+              padding: '4px 14px',
+              fontFamily: 'system-ui',
+              fontSize: 14,
+              fontWeight: 800,
+              color: crestTone.accent,
+            }}>
+              ✨ สำเร็จแล้ว {Math.round(totalPct * 100)}%
+            </span>
+            {branchBanner.metaText && (
+              <span style={{ fontFamily: 'system-ui', fontSize: 12, color: 'var(--mute)' }}>
+                {branchBanner.metaText}
+              </span>
+            )}
+          </div>
         </div>
       </div>
 
