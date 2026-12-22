@@ -1,7 +1,14 @@
 import { useRef, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { isUrgentItem } from '../units.js';
-import { extractPicklistBranch, validatePicklistLocationGuard } from '../warehouseHelpers.js';
+import { extractPicklistBranch } from '../warehouseHelpers.js';
+import {
+  buildFileLocationMap,
+  detectPicklistColumns,
+  fetchMasterLocations,
+  formatMasterLocationNotice,
+  resolvePicklistLocations,
+} from '../masterLocationHelpers.js';
 
 const TEMPLATE_CSV = [
   'ColA,ColB,ColC,ColD,ColE,ColF,ColG',
@@ -29,22 +36,27 @@ function parseBarcodes(val) {
     .filter((v, idx, arr) => arr.indexOf(v) === idx);
 }
 
+function cellAt(vals, index) {
+  return index >= 0 ? vals[index] : '';
+}
+
 function rowsToItems(rows) {
+  const cols = detectPicklistColumns(rows[0]);
   return rows
     .slice(1)
     .map(vals => {
-      const barcodes = parseBarcodes(vals[2]);
+      const barcodes = parseBarcodes(cellAt(vals, cols.barcode));
       return {
-        no:       toStr(vals[0]),            // ColA — ลำดับที่จากไฟล์ (โชว์ใน popup 📋 ดูรายการ Picklist)
-        sku:      toStr(vals[1]),
-        barcode:  barcodes.join(','),
+        no:         toStr(cellAt(vals, cols.no)),            // ColA — ลำดับที่จากไฟล์ (โชว์ใน popup 📋 ดูรายการ Picklist)
+        sku:        toStr(cellAt(vals, cols.sku)),
+        barcode:    barcodes.join(','),
         // ColC ดิบ — item.barcode จะโดน applyBarcodeMap merge เป็น comma-list ภายหลัง popup ต้องใช้ค่าจากไฟล์
         rawBarcode: barcodes.join(','),
-        name:     String(vals[3] ?? '').trim(),
-        unit:     String(vals[4] ?? '').trim(),
-        qty:      Math.max(1, parseInt(vals[5], 10) || 1),
-        location: String(vals[6] ?? '').trim(),
-        abc:      String(vals[7] ?? '').trim(), // ColH — ABC class
+        name:       String(cellAt(vals, cols.name) ?? '').trim(),
+        unit:       String(cellAt(vals, cols.unit) ?? '').trim(),
+        qty:        Math.max(1, parseInt(cellAt(vals, cols.qty), 10) || 1),
+        location:   String(cellAt(vals, cols.location) ?? '').trim(),
+        abc:        String(cellAt(vals, cols.abc) ?? '').trim(), // ColH (หรือ ColG หากตัด Location ออก) — ABC class
       };
     })
     .filter(item => item.sku && item.name);
@@ -83,12 +95,56 @@ function parseWorkbook(input, type) {
   return rowsToItems(rows);
 }
 
+async function resolveItemsWithMasterLocation(items) {
+  try {
+    const masterMap = await fetchMasterLocations(items.map(it => it.sku));
+    const resolved = resolvePicklistLocations(items, masterMap);
+    return {
+      ok: true,
+      items: resolved.items,
+      notice: formatMasterLocationNotice({
+        borrowed: resolved.borrowed,
+        unresolved: resolved.unresolved,
+        totalCount: items.length,
+        mode: 'import',
+        fallbackFromFile: false,
+      }),
+    };
+  } catch (err) {
+    const reason = err?.message || 'ไม่สามารถเชื่อมต่อบริการ AninMasterLocation ได้';
+    const useFileFallback = window.confirm(
+      `⚠ ไม่สามารถดึงข้อมูล Location จาก AninMasterLocation ได้\n\n` +
+      `สาเหตุ: ${reason}\n` +
+      `(ระบบไม่ถือว่าเป็น "ไม่มีตำแหน่ง" — อาจเกิดจากเครือข่ายหรือเซิร์ฟเวอร์ขัดข้องชั่วคราว)\n\n` +
+      `ต้องการใช้คอลัมน์ LOCATION จากไฟล์ Picklist ชั่วคราว (โหมดสำรอง) เพื่อดำเนินการต่อหรือไม่?\n` +
+      `• กด "ตกลง" = ใช้คอลัมน์ LOCATION จากไฟล์ Picklist ชั่วคราว\n` +
+      `• กด "ยกเลิก" = ยกเลิกการอัปโหลด (ข้อมูล Picklist เดิมยังไม่ถูกเปลี่ยน)`,
+    );
+    if (!useFileFallback) return { ok: false };
+
+    const fileMap = buildFileLocationMap(items);
+    const resolved = resolvePicklistLocations(items, fileMap);
+    return {
+      ok: true,
+      items: resolved.items,
+      notice: formatMasterLocationNotice({
+        borrowed: resolved.borrowed,
+        unresolved: resolved.unresolved,
+        totalCount: items.length,
+        mode: 'import',
+        fallbackFromFile: true,
+      }),
+    };
+  }
+}
+
 export default function ImportCatalog({ catalog, meta, onImport, locked = false, lockedHint = '' }) {
   const fileRef = useRef(null);
   const urgentRef = useRef(null);
   const [branch, setBranch] = useState(null);
   const [fileDate, setFileDate] = useState(null);
-  const [importing, setImporting] = useState(false);
+  const [importStatus, setImportStatus] = useState(''); // '' | 'fetching' | 'saving'
+  const importing = importStatus !== '';
 
   const displayBranch = branch ?? meta?.branch;
   const displayFileDate = fileDate ?? meta?.fileDate;
@@ -98,7 +154,7 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
   function readItems(e, cb) {
     const file = e.target.files[0];
     e.target.value = '';
-    if (!file || locked) return;
+    if (!file || locked || importing) return;
     const isCsv = /\.csv$/i.test(file.name);
     const reader = new FileReader();
     reader.onload = (ev) => {
@@ -122,24 +178,6 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
           `⛔ ไฟล์นี้เป็น Picklist เบิกด่วน\n\n` +
           `"${file.name}"\n\n` +
           `ปุ่มนี้จะแทนที่รายการเบิกทั้งวัน — กรุณาใช้ปุ่ม "📌 อัปโหลดไฟล์ Picklist เบิกด่วน" แทน`
-        );
-        return;
-      }
-      const locationGuard = validatePicklistLocationGuard(items);
-      if (!locationGuard.ok) {
-        const preview = locationGuard.missing.slice(0, 10).map(item => {
-          const position = item.no ? `ลำดับ ${item.no}` : `แถว ${item.rowNumber}`;
-          return `• ${position} · SKU ${item.sku || 'ไม่ระบุ'}`;
-        }).join('\n');
-        const remaining = locationGuard.missing.length > 10
-          ? `\n• และอีก ${locationGuard.missing.length - 10} รายการ`
-          : '';
-        window.alert(
-          `⛔ อัปโหลด Picklist ปกติไม่ได้\n\n` +
-          `พบสินค้าไม่มี Location ${locationGuard.missing.length} จาก ${items.length} รายการ\n\n` +
-          `${preview}${remaining}\n\n` +
-          `กรุณาใส่ Location ให้ครบทุกรายการแล้วอัปโหลดใหม่\n` +
-          `ข้อมูล Picklist เดิมยังไม่ถูกเปลี่ยน`,
         );
         return;
       }
@@ -171,22 +209,28 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
         );
         if (!ok) return;
       }
-      setImporting(true);
+      setImportStatus('fetching');
+      let resolved;
       let accepted;
       try {
-        accepted = await onImport(items, { branch: b, fileDate: fd, fileName });
+        resolved = await resolveItemsWithMasterLocation(items);
+        if (!resolved.ok) return;
+        setImportStatus('saving');
+        accepted = await onImport(resolved.items, { branch: b, fileDate: fd, fileName });
       } finally {
-        setImporting(false);
+        setImportStatus('');
       }
       if (accepted === false) return;
       setBranch(b);
       setFileDate(fd);
+      if (resolved.notice) window.alert(resolved.notice);
     });
   }
 
   // ── ปุ่มเบิกด่วน: แทนที่รายการด่วนเดิม "ทั้งหมดทุกสาขา" ไม่แตะ Picklist ปกติ (ดู onImport ใน App.jsx) ──
+  // → ดึง Location จาก AninMasterLocation (ยืม SKU ใกล้เคียงได้เหมือน Picklist ปกติ) เพื่อให้พนักงานหยิบได้เร็วขึ้น
   // → stamp branch ลงทุกรายการ (เบิกด่วนคนละสาขากับงานปกติได้ — scan แรกอ่าน item.branch เพื่อล็อกปลายทางลัง)
-  // → urgent=true → zoneOfItem จัดเข้า NOLOC_ZONE เสมอโดยไม่อ่าน Col G → เห็นเฉพาะคนที่ tick โซน 📌เบิกด่วน
+  // → urgent=true → zoneOfItem จัดเข้า NOLOC_ZONE เสมอ → เห็นเฉพาะคนที่ tick โซน 📌เบิกด่วน
   function handleUrgentFile(e) {
     readItems(e, async (items, file) => {
       const b = extractPicklistBranch(file.name);
@@ -220,19 +264,24 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
       const fd = `${d.getDate()}/${d.getMonth() + 1}/${d.getFullYear()}`;
       const fileName = file.name.replace(/\.(csv|xlsx|xls)$/i, '');
       // ไม่ setBranch/setFileDate — badge ปุ่ม 1 ยังโชว์ Picklist ปกติของวัน (เบิกด่วนไม่ใช่เจ้าของ _meta)
-      setImporting(true);
+      setImportStatus('fetching');
+      let resolved;
       let accepted;
       try {
-        accepted = await onImport(items.map(it => ({ ...it, branch: b, urgent: true })), null, {
+        resolved = await resolveItemsWithMasterLocation(items);
+        if (!resolved.ok) return;
+        setImportStatus('saving');
+        accepted = await onImport(resolved.items.map(it => ({ ...it, branch: b, urgent: true })), null, {
           urgent: true,
           branch: b,
           fileDate: fd,
           fileName,
         });
       } finally {
-        setImporting(false);
+        setImportStatus('');
       }
       if (accepted === false) return;
+      if (resolved.notice) window.alert(resolved.notice);
     });
   }
 
@@ -250,7 +299,9 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
       <input ref={fileRef} type="file" accept=".csv,.xlsx,.xls" style={{ display: 'none' }} onChange={handleFile} />
       <button className={`btn sm${displayFileDate ? ' primary' : ''}`} style={{ minWidth: 240 }} disabled={importing || locked} onClick={() => fileRef.current?.click()}>
         {'1 · '}
-        {importing
+        {importStatus === 'fetching'
+          ? 'กำลังดึง Location…'
+          : importStatus === 'saving'
           ? 'กำลังบันทึก Picklist…'
           : displayFileDate
           ? displayBranch ? `✅ อัปโหลดไฟล์ Picklist_${displayBranch} แล้ว` : '⚠ อัปโหลดไฟล์ Picklist แล้ว (ไม่มีรหัสสาขา)'
@@ -274,7 +325,11 @@ export default function ImportCatalog({ catalog, meta, onImport, locked = false,
           chip นับด้วย isUrgentItem → อัปไฟล์เดิมซ้ำแล้วเลขต้องไม่โต = เห็นได้ทันทีว่าแทนที่ ไม่ได้บวกทับ */}
       <input ref={urgentRef} type="file" accept=".csv,.xlsx,.xls" style={{ display: 'none' }} onChange={handleUrgentFile} />
       <button className={`btn sm${urgentCount > 0 ? ' primary' : ''}`} style={{ minWidth: 240 }} disabled={importing || locked} onClick={() => urgentRef.current?.click()}>
-        📌 อัปโหลดไฟล์ Picklist เบิกด่วน
+        {importStatus === 'fetching'
+          ? 'กำลังดึง Location…'
+          : importStatus === 'saving'
+          ? 'กำลังบันทึก Picklist…'
+          : '📌 อัปโหลดไฟล์ Picklist เบิกด่วน'}
       </button>
       {locked && (
         <span className="chip" style={{ fontFamily: 'system-ui', fontSize: 13 }}>

@@ -51,20 +51,22 @@ export const lookupFactor = (factorMap, sku, unit) =>
 
 // โซนจาก location — แหล่งเดียว ใช้ทั้ง computeCatalogByPacker (App.jsx) และ ZoneAssign
 // (เดิม regex เดียวกันก๊อปอยู่ 2 ไฟล์ — บทเรียนเดียวกับ lookupFactor: สูตรเดียวห้ามมี 2 ก๊อป)
-// NOLOC_ZONE = โซนพิเศษของรายการ "ไม่มี location" (Picklist เบิกด่วน) — tick ให้พนักงานใน ZoneAssign ได้
+// NOLOC_ZONE = โซนพิเศษของรายการ Picklist เบิกด่วน (📌 เบิกด่วน) — tick ให้พนักงานใน ZoneAssign ได้
+// MISSING_LOC_ZONE = โซนสำรองเฉพาะรายการปกติที่ไม่มี Location จริงสักตัวทั้งไฟล์ (❓ ไม่มีตำแหน่ง) แยกขาดจากเบิกด่วน
 // ขึ้นต้น '__' + lowercase → ชนกับโซนจริง (A/B/COOL ที่ uppercase เสมอ) ไม่ได้
 export const NOLOC_ZONE = '__noloc';
+export const MISSING_LOC_ZONE = '__missing_loc';
 export const zoneOf = (location) => {
-  const m = (location || '').match(/^([A-Za-z]+)/);
-  return m ? m[1].toUpperCase() : NOLOC_ZONE;
+  const raw = String(location || '').trim();
+  if (!raw || raw.toUpperCase() === 'DELETE') return MISSING_LOC_ZONE;
+  const m = raw.match(/^([A-Za-z]+)/);
+  return m ? m[1].toUpperCase() : MISSING_LOC_ZONE;
 };
 
-// Picklist เบิกด่วนต้องเข้าโซนพิเศษเสมอ แม้ Col G (location) ในไฟล์จะมีค่า
+// Picklist เบิกด่วนต้องเข้าโซนพิเศษ NOLOC_ZONE เสมอ แม้จะมี location จาก AninMasterLocation
 // - urgent=true: รายการที่ import หลังเพิ่มกฎนี้
 // - item.branch: backward-compatible กับรายการด่วนเดิม ซึ่ง stamp branch ต่อรายการไว้แล้ว
-// รายการ Picklist ปกติไม่มีสอง field นี้ จึงยังแยกโซนจาก location เหมือนเดิม
-// ⚠ ห้ามใช้ zoneOfItem(it) === NOLOC_ZONE แทน isUrgentItem — zoneOfItem คืน NOLOC_ZONE ให้รายการ "ปกติ"
-// ที่ location ว่างด้วย (ไม่ใช่แค่รายการด่วน) → ใช้กรองรายการด่วนเมื่อไหร่ รายการปกติจะโดนลบทิ้งไปด้วย
+// รายการ Picklist ปกติไม่มีสอง field นี้ จึงยังแยกโซนจาก location (หรือ MISSING_LOC_ZONE ถ้าไม่มีตำแหน่ง)
 export const isUrgentItem = (item) => item?.urgent === true || Boolean(item?.branch);
 export const zoneOfItem = (item) => isUrgentItem(item) ? NOLOC_ZONE : zoneOf(item?.location);
 
