@@ -1680,10 +1680,8 @@ function WarehouseScene({
   }, [w, packers.length]);
 
   const subtitle = simActive
-    ? 'โหมดจำลอง · กิลด์คลังยา Anin (ไม่บันทึกและไม่กระทบข้อมูลจริง)'
-    : !hasCatalog
-      ? ''
-      : 'กิลด์คลังยา Anin · อัปเดตตำแหน่งตามการสแกนแบบเรียลไทม์';
+    ? 'โหมดจำลอง (ไม่บันทึกและไม่กระทบข้อมูลจริง)'
+    : '';
 
   return (
     <div ref={wrapRef} style={{ marginBottom: 24 }}>
