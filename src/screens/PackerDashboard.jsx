@@ -2340,18 +2340,6 @@ export default function PackerDashboard({
 
           <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', gap: 12, flexWrap: 'wrap', marginTop: 2 }}>
             <span style={{
-              background: '#ffffff',
-              border: '1.5px solid #8b6f4e',
-              borderRadius: 999,
-              padding: '4px 14px',
-              fontFamily: 'system-ui',
-              fontSize: 14,
-              fontWeight: 700,
-              color: '#3d2b14',
-            }}>
-              📦 ปิดแล้ว <strong>{currentClosedCount}</strong> ลัง
-            </span>
-            <span style={{
               background: crestTone.soft,
               border: `1.5px solid ${crestTone.accent}`,
               borderRadius: 999,
@@ -2362,6 +2350,18 @@ export default function PackerDashboard({
               color: crestTone.accent,
             }}>
               ✨ สำเร็จแล้ว {Math.round(totalPct * 100)}%
+            </span>
+            <span style={{
+              background: '#ffffff',
+              border: '1.5px solid #8b6f4e',
+              borderRadius: 999,
+              padding: '4px 14px',
+              fontFamily: 'system-ui',
+              fontSize: 14,
+              fontWeight: 700,
+              color: '#3d2b14',
+            }}>
+              ลงลังแล้ว <strong>{currentClosedCount}</strong> ลัง เตรียมส่ง
             </span>
             {branchBanner.metaText && (
               <span style={{ fontFamily: 'system-ui', fontSize: 12, color: 'var(--mute)' }}>
