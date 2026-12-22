@@ -20,7 +20,7 @@ export const BRANCHES = [
     name: 'KKL',
     role: 'branch',
     staff: [
-      { code: 'KKL-01', name: 'รอผู้ช่วย' },
+      { code: 'KKL-01', name: 'จิ๋ว' },
       { code: 'KKL-02', name: 'ทราย' },
       { code: 'KKL-09', name: 'แพรว', role: 'pharmacist' },  // เภสัช
     ],
