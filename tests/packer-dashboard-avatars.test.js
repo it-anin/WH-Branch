@@ -10,6 +10,7 @@ import {
   ALL_CHIBI_SLEEP_SRCS,
   ALL_CHIBI_SRCS,
   CHIBI_SPRITE_METRICS,
+  CRATES_PER_ROW,
   DEFAULT_AVATAR_SRC,
   DEFAULT_PACK_SRC,
   DEFAULT_SHEET_SRC,
@@ -24,6 +25,7 @@ import {
   SLEEP_IDLE_MS,
   advanceSimulationState,
   computeChibiSpriteRect,
+  computeCrateStackLayout,
   computeMainAisleHomeSlots,
   computeOutsideZoneSlotOffset,
   computeRapidPackResetT,
@@ -31,6 +33,8 @@ import {
   computeWalkStepIntervalMs,
   computeWarehouseSceneMetrics,
   createSimulationScenario,
+  formatThaiShortDate,
+  formatThaiTimeLabel,
   getPackerAvatar,
   hasActivePicklistForBranch,
   hasNewLiveScan,
@@ -46,6 +50,7 @@ import {
   selectPackFrameIndex,
   selectSpriteFrameCoord,
   selectSpriteFrameSlot,
+  summarizeDailyCompletedBoxes,
 } from '../src/packerAvatars.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -730,4 +735,144 @@ test('computeWarehouseSceneMetrics scales Chibi detail smoothly across desktop w
       `Outdoor sprite pill top must sit below zone badge at drawSize=${m.drawSize}`
     );
   });
+});
+
+test('summarizeDailyCompletedBoxes counts today finished boxes across statuses, computes last closed time, isolates branches, and supports simulation', () => {
+  const todayRef = new Date(2026, 11, 22, 15, 0, 0).getTime(); // 22 Dec 2026 15:00 local
+  const today0915 = new Date(2026, 11, 22, 9, 15, 0).getTime();
+  const today1140 = new Date(2026, 11, 22, 11, 40, 0).getTime();
+  const today1432 = new Date(2026, 11, 22, 14, 32, 0).getTime();
+  const yesterday2350 = new Date(2026, 11, 21, 23, 50, 0).getTime();
+  const today0005 = new Date(2026, 11, 22, 0, 5, 0).getTime();
+
+  assert.equal(formatThaiShortDate(todayRef), '22 ธ.ค. 2569');
+  assert.equal(formatThaiTimeLabel(today1432), '14:32 น.');
+  assert.equal(formatThaiTimeLabel(null), '—');
+
+  const boxes = [
+    // Today finished across 3 statuses & 3 branches
+    { id: 'BX-2212-0001', status: 'received', branch: 'SRC', createdAt: today0915 - 600_000, closedAt: today0915 },
+    { id: 'BX-2212-0002', status: 'exported', branch: 'KKL', createdAt: today1140 - 600_000, closedAt: today1140 },
+    { id: 'BX-2212-0003', status: 'closed', branch: 'SRC', createdAt: today1432 - 600_000, closedAt: today1432 },
+    // Created yesterday night, closed past midnight today -> belongs to today!
+    { id: 'BX-2112-0099', status: 'closed', branch: 'SSS', createdAt: yesterday2350, closedAt: today0005 },
+    // Closed yesterday -> excluded from today's tally
+    { id: 'BX-2112-0088', status: 'received', branch: 'SRC', createdAt: yesterday2350 - 3_600_000, closedAt: yesterday2350 },
+    // Still open/packing today -> not counted as finished, tracked in openCount
+    { id: 'BX-2212-0004', status: 'open', branch: 'SRC', createdAt: today1432 + 120_000 },
+    { id: 'BX-2212-0005', status: 'packing', branch: 'KKL', createdAt: today1432 + 180_000 },
+    // Unlabeled branch box (warehouse sees it, branch view excludes it)
+    { id: 'BX-2212-0006', status: 'closed', branch: null, createdAt: today0915, closedAt: today0915 + 60_000 },
+  ];
+
+  // 1) Warehouse view: sees all 5 finished boxes today (SRC x2 + KKL + SSS + unlabeled) & latest close time 14:32
+  const wh = summarizeDailyCompletedBoxes({ boxes, branchCode: null, now: todayRef });
+  assert.equal(wh.count, 5);
+  assert.equal(wh.openCount, 2);
+  assert.equal(wh.lastClosedAt, today1432);
+  assert.equal(wh.lastClosedTimeText, '14:32 น.');
+  assert.equal(wh.dateText, '22 ธ.ค. 2569');
+
+  // 2) Branch SRC view: strictly isolated to SRC only (2 finished today, 1 open, latest 14:32)
+  const src = summarizeDailyCompletedBoxes({ boxes, branchCode: 'SRC', now: todayRef });
+  assert.equal(src.count, 2);
+  assert.equal(src.openCount, 1);
+  assert.equal(src.lastClosedAt, today1432);
+  assert.equal(src.lastClosedTimeText, '14:32 น.');
+
+  // 3) Branch KKL view: strictly isolated to KKL (1 finished at 11:40, 1 open)
+  const kkl = summarizeDailyCompletedBoxes({ boxes, branchCode: 'KKL', now: todayRef });
+  assert.equal(kkl.count, 1);
+  assert.equal(kkl.openCount, 1);
+  assert.equal(kkl.lastClosedAt, today1140);
+  assert.equal(kkl.lastClosedTimeText, '11:40 น.');
+
+  // 4) Legacy fallback without closedAt/createdAt (matched by BX-DDMM- prefix + highest HH:mm updated string)
+  const legacyBoxes = [
+    { id: 'BX-2212-0001', status: 'closed', branch: 'SRC', updated: '09:10' },
+    { id: 'BX-2212-0002', status: 'exported', branch: 'SRC', updated: '13:45' },
+    { id: 'BX-2112-0001', status: 'closed', branch: 'SRC', updated: '18:00' }, // yesterday prefix -> ignored
+  ];
+  const legacy = summarizeDailyCompletedBoxes({ boxes: legacyBoxes, branchCode: null, now: todayRef });
+  assert.equal(legacy.count, 2);
+  assert.equal(legacy.lastClosedAt, null);
+  assert.equal(legacy.lastClosedTimeText, '13:45 น.');
+
+  // 5) Empty day
+  const empty = summarizeDailyCompletedBoxes({ boxes: [], branchCode: null, now: todayRef });
+  assert.equal(empty.count, 0);
+  assert.equal(empty.openCount, 0);
+  assert.equal(empty.lastClosedAt, null);
+  assert.equal(empty.lastClosedTimeText, '—');
+
+  // 6) Simulation mode tracks simulated finished boxes & latest completion timestamp
+  const packers = [
+    { code: 'EMP-01', name: 'มุก' },
+    { code: 'EMP-02', name: 'แล็ค' },
+  ];
+  let sim = createSimulationScenario(packers);
+  const simStart = summarizeDailyCompletedBoxes({
+    boxes: sim.boxes,
+    simActive: true,
+    simScanProgress: sim.scanProgress,
+    simCompletedBoxTimes: sim.completedBoxTimes,
+    now: todayRef,
+  });
+  assert.equal(simStart.count, 0);
+  assert.equal(simStart.openCount, 2);
+  assert.equal(simStart.lastClosedTimeText, '—');
+
+  let stepNow = today1432;
+  while (!sim.completed) {
+    stepNow += 60_000;
+    sim = advanceSimulationState(sim, { burstPackers: 2, rng: () => 0.1, now: stepNow });
+  }
+  const simDone = summarizeDailyCompletedBoxes({
+    boxes: sim.boxes,
+    simActive: true,
+    simScanProgress: sim.scanProgress,
+    simCompletedBoxTimes: sim.completedBoxTimes,
+    now: todayRef,
+  });
+  assert.equal(simDone.count, 2);
+  assert.equal(simDone.openCount, 0);
+  assert.equal(simDone.lastClosedAt, stepNow);
+  assert.equal(simDone.lastClosedTimeText, formatThaiTimeLabel(stepNow));
+});
+
+test('computeCrateStackLayout renders exact real box count stacked 5 per row without clipping or capping', () => {
+  assert.equal(CRATES_PER_ROW, 5);
+
+  const zero = computeCrateStackLayout(0);
+  assert.equal(zero.total, 0);
+  assert.equal(zero.rowCount, 0);
+  assert.deepEqual(zero.crates, []);
+
+  // 1..5 crates stay on row 0, 6th crate starts row 1 col 0 above crate 0
+  const six = computeCrateStackLayout(6);
+  assert.equal(six.total, 6);
+  assert.equal(six.rowCount, 2);
+  assert.equal(six.crates.length, 6);
+  assert.deepEqual(six.crates.map((c) => [c.row, c.col]), [
+    [0, 0], [0, 1], [0, 2], [0, 3], [0, 4],
+    [1, 0],
+  ]);
+  assert.equal(six.crates[5].x, six.crates[0].x, 'row 1 col 0 must align squarely over row 0 col 0');
+  assert.ok(six.crates[5].y + six.crates[5].h < six.crates[0].y, 'row 1 must sit above row 0 without overlap');
+
+  // 24 crates = 4 full rows of 5 + top row of 4 (all 24 rendered, no 15-box cap)
+  const twentyFour = computeCrateStackLayout(24);
+  assert.equal(twentyFour.crates.length, 24);
+  assert.equal(twentyFour.rowCount, 5);
+  assert.equal(twentyFour.crates.filter((c) => c.row === 4).length, 4);
+  assert.ok(twentyFour.crates.every((c) => c.y >= 0 && c.x >= 0 && c.x + c.w <= twentyFour.viewBoxW));
+
+  // 42 crates = 9 rows (8 full + 2 on top); viewBox expands vertically while displayH stays bounded cleanly
+  const fortyTwo = computeCrateStackLayout(42);
+  assert.equal(fortyTwo.crates.length, 42);
+  assert.equal(fortyTwo.rowCount, 9);
+  assert.equal(fortyTwo.crates.filter((c) => c.row === 8).length, 2);
+  assert.ok(fortyTwo.viewBoxH > fortyTwo.displayH);
+  assert.equal(fortyTwo.displayH, 150);
+  assert.ok(fortyTwo.crates.every((c) => c.y >= 0 && c.y + c.h <= fortyTwo.viewBoxH));
 });

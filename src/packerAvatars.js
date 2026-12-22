@@ -609,6 +609,7 @@ export function createSimulationScenario(packers = []) {
     boxes,
     itemsByBox: {},
     scanProgress,
+    completedBoxTimes: {},
     stepCount: 0,
     totalNeed,
     totalGot: 0,
@@ -621,7 +622,7 @@ export function createSimulationScenario(packers = []) {
  * สุ่มเลือกพนักงานที่ยังไม่ครบ 100% จำนวน 1..burstPackers คน แล้วเพิ่มยอดชิ้น +1 หรือ +2
  * เมื่อครบ 100% ทุกคนแล้วจะคืน state เดิมเพื่อค้างท่าฉลองมงกุฎทองไว้
  */
-export function advanceSimulationState(simState, { burstPackers = 2, rng = Math.random } = {}) {
+export function advanceSimulationState(simState, { burstPackers = 2, rng = Math.random, now = Date.now() } = {}) {
   if (!simState || simState.completed) return simState;
 
   const boxIds = Object.keys(simState.scanProgress || {});
@@ -642,6 +643,7 @@ export function advanceSimulationState(simState, { burstPackers = 2, rng = Math.
   const chosen = new Set(pool.slice(0, pickCount));
 
   const nextScanProgress = {};
+  const nextCompletedBoxTimes = { ...(simState.completedBoxTimes || {}) };
   let nextTotalGot = 0;
 
   boxIds.forEach((boxId) => {
@@ -669,11 +671,16 @@ export function advanceSimulationState(simState, { burstPackers = 2, rng = Math.
       return it;
     });
     nextScanProgress[boxId] = nextItems;
+    const boxFinished = nextItems.length > 0 && nextItems.every((it) => (Number(it.got) || 0) >= (Number(it.need) || 0));
+    if (boxFinished && !nextCompletedBoxTimes[boxId]) {
+      nextCompletedBoxTimes[boxId] = Number.isFinite(Number(now)) ? Number(now) : Date.now();
+    }
   });
 
   return {
     ...simState,
     scanProgress: nextScanProgress,
+    completedBoxTimes: nextCompletedBoxTimes,
     stepCount: (simState.stepCount || 0) + 1,
     totalGot: nextTotalGot,
     completed: nextTotalGot >= simState.totalNeed,
@@ -898,5 +905,240 @@ export function scopeDashboardDataForBranch({
     itemsByBox: scopedItemsByBox,
     scanProgress: scopedScanProgress,
     hasMatchingCatalog: true,
+  };
+}
+
+const THAI_SHORT_MONTHS = [
+  'ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.',
+  'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.',
+];
+const FINISHED_BOX_STATUSES = new Set(['closed', 'exported', 'received']);
+const OPEN_BOX_STATUSES = new Set(['open', 'packing']);
+
+function isSameLocalCalendarDay(timestampMs, refDate) {
+  const ms = Number(timestampMs);
+  if (!Number.isFinite(ms) || ms <= 0) return false;
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return false;
+  return (
+    d.getFullYear() === refDate.getFullYear() &&
+    d.getMonth() === refDate.getMonth() &&
+    d.getDate() === refDate.getDate()
+  );
+}
+
+function parseClockMinutes(text) {
+  const m = String(text || '').match(/(\d{1,2})[:.](\d{2})/);
+  if (!m) return -1;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return -1;
+  return hh * 60 + mm;
+}
+
+/**
+ * แปลงวันที่เป็นรูปแบบไทยสั้น เช่น "22 ธ.ค. 2569" แบบ deterministic ทุกเบราว์เซอร์/Node
+ */
+export function formatThaiShortDate(dateInput = Date.now()) {
+  const d = dateInput instanceof Date ? dateInput : new Date(Number(dateInput) || Date.now());
+  if (Number.isNaN(d.getTime())) return '';
+  return `${d.getDate()} ${THAI_SHORT_MONTHS[d.getMonth()]} ${d.getFullYear() + 543}`;
+}
+
+/**
+ * แปลงเวลา epoch ms เป็น "HH:mm น." เช่น "14:32 น." (คืน '—' เมื่อไม่มีเวลา)
+ */
+export function formatThaiTimeLabel(timestampMs) {
+  const ms = Number(timestampMs);
+  if (!Number.isFinite(ms) || ms <= 0) return '—';
+  const d = new Date(ms);
+  if (Number.isNaN(d.getTime())) return '—';
+  const hh = String(d.getHours()).padStart(2, '0');
+  const mm = String(d.getMinutes()).padStart(2, '0');
+  return `${hh}:${mm} น.`;
+}
+
+/**
+ * สรุปจำนวนลังที่จัดเสร็จแล้วของวันนั้น ๆ (status: closed / exported / received) และเวลาที่ลงลังสุดท้าย
+ * สำหรับการ์ดคลังลังกิลด์ (Guild Crate Vault — แบบที่ 9) บนหน้า PackerDashboard
+ * - ใช้ข้อมูล boxes ที่โหลดอยู่แล้ว (0 Firestore reads เพิ่มเติม)
+ * - ฝั่งสาขา (branchCode = SRC/KKL/SSS) กรองเฉพาะลังของสาขานั้น ๆ ขาด 100% แม้คลังจะเปลี่ยนไปทำสาขาอื่นแล้ว
+ * - โหมดจำลอง (simActive = true) นับลังจำลองที่สแกนครบทุกชิ้นแล้วพร้อมเวลาปิดจำลองล่าสุด
+ */
+export function summarizeDailyCompletedBoxes({
+  boxes = [],
+  branchCode = null,
+  simActive = false,
+  simScanProgress = null,
+  simCompletedBoxTimes = null,
+  now = Date.now(),
+} = {}) {
+  const refDate = now instanceof Date ? now : new Date(Number(now) || Date.now());
+  const dateText = formatThaiShortDate(refDate);
+
+  if (simActive) {
+    const simList = Array.isArray(boxes) ? boxes : [];
+    let count = 0;
+    let openCount = 0;
+    let maxClosedAt = null;
+
+    for (const box of simList) {
+      if (!box || !box.id) continue;
+      const items = simScanProgress?.[box.id] || [];
+      const allScanned = items.length > 0 && items.every((it) => (Number(it?.got) || 0) >= (Number(it?.need) || 0));
+      if (FINISHED_BOX_STATUSES.has(box.status) || allScanned) {
+        count += 1;
+        const ts = Number(simCompletedBoxTimes?.[box.id] ?? box.closedAt);
+        if (Number.isFinite(ts) && ts > 0 && (maxClosedAt === null || ts > maxClosedAt)) {
+          maxClosedAt = ts;
+        }
+      } else {
+        openCount += 1;
+      }
+    }
+
+    return {
+      count,
+      openCount,
+      lastClosedAt: maxClosedAt,
+      lastClosedTimeText: maxClosedAt !== null ? formatThaiTimeLabel(maxClosedAt) : '—',
+      dateText,
+    };
+  }
+
+  const targetBranch = normalizeBranch(branchCode);
+  const dd = String(refDate.getDate()).padStart(2, '0');
+  const mm = String(refDate.getMonth() + 1).padStart(2, '0');
+  const todayIdPrefix = `BX-${dd}${mm}-`;
+
+  let count = 0;
+  let openCount = 0;
+  let maxClosedAt = null;
+  let fallbackUpdatedText = '';
+  let fallbackUpdatedMins = -1;
+
+  for (const box of boxes || []) {
+    if (!box || !box.id) continue;
+    if (targetBranch && normalizeBranch(box.branch) !== targetBranch) continue;
+
+    if (FINISHED_BOX_STATUSES.has(box.status)) {
+      const closedTs = Number(box.closedAt);
+      const createdTs = Number(box.createdAt);
+      const hasClosedTs = Number.isFinite(closedTs) && closedTs > 0;
+      const hasCreatedTs = Number.isFinite(createdTs) && createdTs > 0;
+
+      let belongsToToday = false;
+      if (hasClosedTs) {
+        belongsToToday = isSameLocalCalendarDay(closedTs, refDate);
+      } else if (hasCreatedTs) {
+        belongsToToday = isSameLocalCalendarDay(createdTs, refDate);
+      } else {
+        belongsToToday = String(box.id).startsWith(todayIdPrefix);
+      }
+
+      if (!belongsToToday) continue;
+
+      count += 1;
+      const effectiveTs = hasClosedTs ? closedTs : (hasCreatedTs ? createdTs : null);
+      if (effectiveTs !== null) {
+        if (maxClosedAt === null || effectiveTs > maxClosedAt) {
+          maxClosedAt = effectiveTs;
+        }
+      } else {
+        const rawUpdated = String(box.updated || '').trim();
+        if (rawUpdated && rawUpdated !== '—') {
+          const mins = parseClockMinutes(rawUpdated);
+          if (!fallbackUpdatedText || mins > fallbackUpdatedMins) {
+            fallbackUpdatedText = rawUpdated;
+            fallbackUpdatedMins = mins;
+          }
+        }
+      }
+    } else if (OPEN_BOX_STATUSES.has(box.status)) {
+      const createdTs = Number(box.createdAt);
+      const belongsToToday = (Number.isFinite(createdTs) && createdTs > 0)
+        ? isSameLocalCalendarDay(createdTs, refDate)
+        : String(box.id).startsWith(todayIdPrefix);
+      if (belongsToToday) openCount += 1;
+    }
+  }
+
+  let lastClosedTimeText = '—';
+  if (maxClosedAt !== null) {
+    lastClosedTimeText = formatThaiTimeLabel(maxClosedAt);
+  } else if (fallbackUpdatedText) {
+    lastClosedTimeText = fallbackUpdatedText.endsWith('น.') ? fallbackUpdatedText : `${fallbackUpdatedText} น.`;
+  }
+
+  return {
+    count,
+    openCount,
+    lastClosedAt: maxClosedAt,
+    lastClosedTimeText,
+    dateText,
+  };
+}
+
+export const CRATES_PER_ROW = 5;
+
+/**
+ * คำนวณพิกัดกองลังไม้ซ้อนตามจำนวนลังจริง (จำกัดแถวละ 5 ลังซ้อนขึ้นด้านบน ไม่มีเพดานตัด)
+ * - 1..40 ลัง (1..8 แถว): วาดสเกล 1:1 เต็มความคมชัด
+ * - >40 ลัง: ขยาย viewBox แนวตั้งและย่อสเกลพอดีกรอบ maxDisplayHeight เพื่อแสดงครบทุกลังไม่ดันหัวหน้าจอล้น
+ */
+export function computeCrateStackLayout(count, {
+  perRow = CRATES_PER_ROW,
+  crateW = 22,
+  crateH = 15,
+  gapX = 3,
+  gapY = 2,
+  canvasW = 136,
+  minHeight = 94,
+  maxDisplayHeight = 150,
+} = {}) {
+  const total = Math.max(0, Math.floor(Number(count) || 0));
+  const safePerRow = Math.max(1, Math.floor(Number(perRow) || CRATES_PER_ROW));
+  if (total === 0) {
+    return {
+      total: 0,
+      perRow: safePerRow,
+      rowCount: 0,
+      viewBoxW: canvasW,
+      viewBoxH: minHeight,
+      displayW: canvasW,
+      displayH: minHeight,
+      crates: [],
+    };
+  }
+
+  const rowCount = Math.ceil(total / safePerRow);
+  const rowPitch = crateH + gapY;
+  const topPad = 6;
+  const bottomPad = 10;
+  const neededH = topPad + rowCount * rowPitch - gapY + bottomPad;
+  const viewBoxH = Math.max(minHeight, neededH);
+  const displayH = Math.min(maxDisplayHeight, viewBoxH);
+  const fullRowW = safePerRow * crateW + (safePerRow - 1) * gapX;
+  const startX = (canvasW - fullRowW) / 2;
+  const baseBottom = viewBoxH - bottomPad;
+  const crates = [];
+
+  for (let i = 0; i < total; i++) {
+    const row = Math.floor(i / safePerRow);
+    const col = i % safePerRow;
+    const x = startX + col * (crateW + gapX);
+    const y = baseBottom - (row + 1) * crateH - row * gapY;
+    crates.push({ index: i, row, col, x, y, w: crateW, h: crateH });
+  }
+
+  return {
+    total,
+    perRow: safePerRow,
+    rowCount,
+    viewBoxW: canvasW,
+    viewBoxH,
+    displayW: canvasW,
+    displayH,
+    crates,
   };
 }

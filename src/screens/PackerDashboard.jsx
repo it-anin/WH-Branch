@@ -16,6 +16,7 @@ import {
   PACK_ANIM_DURATION_MS,
   advanceSimulationState,
   computeChibiSpriteRect,
+  computeCrateStackLayout,
   computeMainAisleHomeSlots,
   computeOutsideZoneSlotOffset,
   computeRapidPackResetT,
@@ -36,6 +37,7 @@ import {
   selectDeskTypingFrame,
   selectPackFrameIndex,
   selectSpriteFrameCoord,
+  summarizeDailyCompletedBoxes,
 } from '../packerAvatars.js';
 
 const extractZone = (loc) => {
@@ -1725,6 +1727,182 @@ function Doughnut({ pct, size = 130, stroke = 14, color }) {
   );
 }
 
+const CRATE_FILLS = ['#d6ae6c', '#e0ba78', '#c89b54', '#dfba7c', '#cfa45e'];
+
+// ภาพกองลังไม้ซ้อนตามจำนวนจริง (จำกัดแถวละ 5 ลัง ซ้อนขึ้นทีละแถวครบตามจำนวนจริง)
+function StackedCratesSvg({ count }) {
+  const layout = computeCrateStackLayout(count);
+
+  if (layout.total === 0) {
+    return (
+      <svg
+        width={layout.displayW}
+        height={layout.displayH}
+        viewBox={`0 0 ${layout.viewBoxW} ${layout.viewBoxH}`}
+        fill="none"
+        role="img"
+        aria-label="ยังไม่มีลังที่จัดเสร็จวันนี้"
+      >
+        <rect x="10" y="78" width="116" height="8" rx="4" fill="#d6cfc0" stroke="#8b6f4e" strokeWidth="1.5" />
+        <rect x="38" y="34" width="60" height="40" rx="6" fill="none" stroke="#a69882" strokeWidth="2" strokeDasharray="5 4" />
+        <text x="68" y="59" textAnchor="middle" fill="#888275" fontSize="12" fontWeight="700" fontFamily="system-ui, sans-serif">
+          รอลังแรก
+        </text>
+      </svg>
+    );
+  }
+
+  return (
+    <svg
+      width={layout.displayW}
+      height={layout.displayH}
+      viewBox={`0 0 ${layout.viewBoxW} ${layout.viewBoxH}`}
+      preserveAspectRatio="xMidYMax meet"
+      fill="none"
+      role="img"
+      aria-label={`จัดเสร็จแล้ว ${layout.total} ลัง (${layout.rowCount} แถว)`}
+    >
+      <ellipse cx={layout.viewBoxW / 2} cy={layout.viewBoxH - 4} rx="60" ry="4.5" fill="rgba(58, 38, 16, 0.14)" />
+      <rect x="6" y={layout.viewBoxH - 9} width={layout.viewBoxW - 12} height="4.5" rx="2.25" fill="#c9b58e" stroke="#7a5c32" strokeWidth="1" />
+      {layout.crates.map((cr) => {
+        const fill = CRATE_FILLS[(cr.index * 3 + cr.row) % CRATE_FILLS.length];
+        return (
+          <g key={cr.index}>
+            <rect x={cr.x} y={cr.y} width={cr.w} height={cr.h} rx="3" fill={fill} stroke="#4a3114" strokeWidth="1.6" />
+            <line x1={cr.x + 2} y1={cr.y + 4} x2={cr.x + cr.w - 2} y2={cr.y + 4} stroke="rgba(255,248,224,0.65)" strokeWidth="1.4" />
+            <rect x={cr.x + 8} y={cr.y} width="6" height="6" fill="#e8692b" stroke="#4a3114" strokeWidth="1" />
+          </g>
+        );
+      })}
+    </svg>
+  );
+}
+
+// การ์ดคลังลังกิลด์แสดงจำนวนลังที่จัดเสร็จแล้วของวันนี้ (Guild Crate Vault — แบบที่ 9)
+function DailyCrateVaultCard({ summary, isBranchView, branchCode, simActive, isCelebration }) {
+  const borderColor = isCelebration ? '#c9921e' : '#8b6f4e';
+  const shadowColor = isCelebration ? '#b88424' : '#8b6f4e';
+  const titlePrefix = simActive
+    ? 'คลังลังจำลองวันนี้'
+    : isBranchView && branchCode
+      ? `คลังลังจัดเสร็จวันนี้ (${branchCode})`
+      : 'คลังลังจัดเสร็จวันนี้';
+
+  return (
+    <div style={{
+      display: 'inline-flex',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 14,
+      flexWrap: 'wrap',
+      maxWidth: '100%',
+      position: 'relative',
+      background: 'linear-gradient(180deg, #fffdf4 0%, #f6e9cb 100%)',
+      border: `2px solid ${borderColor}`,
+      borderRadius: 18,
+      padding: '14px 20px',
+      boxShadow: `0 3px 0 ${shadowColor}, inset 0 1px 0 #ffffff`,
+      transition: 'border-color 0.2s ease, box-shadow 0.2s ease',
+      textAlign: 'left',
+    }}>
+      {isCelebration && (
+        <div style={{
+          position: 'absolute',
+          top: -11,
+          right: 14,
+          background: 'linear-gradient(135deg, #ffe270 0%, #f5be2e 100%)',
+          color: '#4f3006',
+          border: '1.5px solid #96640c',
+          borderRadius: 999,
+          padding: '2px 10px',
+          fontFamily: 'system-ui, sans-serif',
+          fontSize: 12,
+          fontWeight: 800,
+          lineHeight: 1.2,
+          boxShadow: '0 2px 4px rgba(105, 68, 12, 0.22)',
+          whiteSpace: 'nowrap',
+        }}>
+          👑 ปิดครบแล้ว!
+        </div>
+      )}
+
+      {/* กองลังไม้ซ้อนตามจำนวนจริง */}
+      <div style={{
+        background: 'rgba(255, 253, 246, 0.75)',
+        border: '1.5px solid #c9b58e',
+        borderRadius: 14,
+        padding: '6px 8px',
+        display: 'flex',
+        alignItems: 'center',
+        justifyContent: 'center',
+        flexShrink: 0,
+      }}>
+        <StackedCratesSvg count={summary.count} />
+      </div>
+
+      {/* ตัวเลขจำนวนลังวันนี้ + เวลาที่ลงลังสุดท้าย */}
+      <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', minWidth: 175 }}>
+        <div style={{
+          fontFamily: 'system-ui, sans-serif',
+          fontSize: 12.5,
+          fontWeight: 800,
+          color: '#7a5c32',
+          letterSpacing: '0.2px',
+          marginBottom: 2,
+        }}>
+          ✦ {titlePrefix} · {summary.dateText}
+        </div>
+        <div style={{ display: 'flex', alignItems: 'baseline', gap: 8 }}>
+          <span style={{
+            fontFamily: '"JetBrains Mono", monospace',
+            fontVariantNumeric: 'tabular-nums',
+            fontSize: 44,
+            fontWeight: 900,
+            lineHeight: 1,
+            color: summary.count > 0 ? '#2b1e10' : '#888275',
+          }}>
+            {summary.count}
+          </span>
+          <span style={{
+            fontFamily: 'system-ui, sans-serif',
+            fontSize: 16,
+            fontWeight: 800,
+            color: '#8b5d24',
+          }}>
+            ลัง
+          </span>
+        </div>
+        <div style={{ marginTop: 8, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          <span style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 6,
+            background: '#ffffff',
+            border: '1.5px solid #c9b58e',
+            borderRadius: 999,
+            padding: '3px 11px',
+            fontFamily: 'system-ui, sans-serif',
+            fontSize: 12.5,
+            fontWeight: 700,
+            color: '#5c4527',
+            whiteSpace: 'nowrap',
+          }}>
+            <span>🕒 เวลาที่ลงลังสุดท้าย</span>
+            <strong style={{
+              fontFamily: '"JetBrains Mono", monospace',
+              fontVariantNumeric: 'tabular-nums',
+              color: summary.lastClosedTimeText !== '—' ? '#e8692b' : '#888275',
+              fontWeight: 800,
+            }}>
+              {summary.lastClosedTimeText}
+            </strong>
+          </span>
+        </div>
+      </div>
+    </div>
+  );
+}
+
 const SIM_BTN_BASE = {
   fontFamily: 'system-ui, sans-serif',
   fontSize: 12.5,
@@ -1754,7 +1932,14 @@ export default function PackerDashboard({
   const [simRunSeq, setSimRunSeq] = useState(0);
   const [sceneResetToken, setSceneResetToken] = useState(0);
   const [autoExitNotice, setAutoExitNotice] = useState('');
+  const [clockTick, setClockTick] = useState(() => Date.now());
   const prevRealScanRef = useRef(scanProgress);
+
+  // อัปเดตตัวจับเวลาทุก 1 นาที เพื่อให้วันที่และยอดลังของวันนี้พลิกข้ามเที่ยงคืนอัตโนมัติ (0 Firestore reads)
+  useEffect(() => {
+    const id = setInterval(() => setClockTick(Date.now()), 60_000);
+    return () => clearInterval(id);
+  }, []);
 
   const simActive = !isBranchView && Boolean(simState);
 
@@ -2039,6 +2224,16 @@ export default function PackerDashboard({
     totalGot,
   });
 
+  const dailyBoxes = summarizeDailyCompletedBoxes({
+    boxes: simActive ? simState.boxes : boxes,
+    branchCode: simActive ? null : branchCode,
+    simActive,
+    simScanProgress: simActive ? simState.scanProgress : null,
+    simCompletedBoxTimes: simActive ? simState.completedBoxTimes : null,
+    now: Math.max(clockTick, Date.now()),
+  });
+  const isVaultCelebration = dailyBoxes.count > 0 && dailyBoxes.openCount === 0 && totalNeed > 0 && totalGot >= totalNeed;
+
   const CREST_TONES = {
     empty: { accent: '#888275', soft: '#ece7db', badgeBg: '#787166', badgeText: '#ffffff', frameBorder: '#8b6f4e', ribbonText: '#7a5c32' },
     sim: { accent: '#c9921e', soft: '#fef3d1', badgeBg: '#c9921e', badgeText: '#fffdf7', frameBorder: '#c9921e', ribbonText: '#8a5d0e' },
@@ -2051,12 +2246,22 @@ export default function PackerDashboard({
 
   return (
     <div className="frame" style={{ padding: 24 }}>
-      {/* ป้ายตราเกียรติยศกิลด์แสดงสาขาที่กำลังแพ็ค (Guild Ribbon Crest — แบบที่ 2) */}
-      <div style={{ textAlign: 'center', marginBottom: 24, padding: '6px 0 20px', borderBottom: '2px dashed var(--line)' }}>
+      {/* แถวหัว Dashboard: ป้ายตราเกียรติยศกิลด์ (แบบที่ 2) คู่กับ การ์ดคลังลังกิลด์ยอดจัดเสร็จวันนี้ (แบบที่ 9) */}
+      <div style={{
+        display: 'flex',
+        flexWrap: 'wrap',
+        alignItems: 'stretch',
+        justifyContent: 'center',
+        gap: 16,
+        marginBottom: 24,
+        padding: '6px 0 20px',
+        borderBottom: '2px dashed var(--line)',
+      }}>
         <div style={{
           display: 'inline-flex',
           flexDirection: 'column',
           alignItems: 'center',
+          justifyContent: 'center',
           gap: 10,
           maxWidth: '100%',
           background: 'linear-gradient(180deg, #fffdf6 0%, #f7eed8 100%)',
@@ -2065,6 +2270,7 @@ export default function PackerDashboard({
           padding: '14px 28px',
           boxShadow: `0 3px 0 ${crestTone.frameBorder}, inset 0 1px 0 #ffffff`,
           transition: 'border-color 0.2s ease, box-shadow 0.2s ease',
+          textAlign: 'center',
         }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'center', gap: 8 }}>
             <span style={{
@@ -2164,6 +2370,14 @@ export default function PackerDashboard({
             )}
           </div>
         </div>
+
+        <DailyCrateVaultCard
+          summary={dailyBoxes}
+          isBranchView={isBranchView}
+          branchCode={branchCode}
+          simActive={simActive}
+          isCelebration={isVaultCelebration}
+        />
       </div>
 
       {/* มุมมองคลังจำลอง 2D Chibi Fantasy (แสดงตลอดเวลา — ถ้ายังไม่มี Picklist ตัวละครจะนั่งหลับ Zzz รออยู่) */}
