@@ -1783,10 +1783,10 @@ function DailyCrateVaultCard({ summary, isBranchView, branchCode, simActive, isC
   const borderColor = isCelebration ? '#c9921e' : '#8b6f4e';
   const shadowColor = isCelebration ? '#b88424' : '#8b6f4e';
   const titlePrefix = simActive
-    ? 'คลังลังจำลองวันนี้'
+    ? 'ลังทั้งหมดที่เตรียมส่ง (จำลอง)'
     : isBranchView && branchCode
-      ? `คลังลังจัดเสร็จวันนี้ (${branchCode})`
-      : 'คลังลังจัดเสร็จวันนี้';
+      ? `ลังทั้งหมดที่เตรียมส่ง (${branchCode})`
+      : 'ลังทั้งหมดที่เตรียมส่ง';
 
   return (
     <div style={{
@@ -1840,7 +1840,7 @@ function DailyCrateVaultCard({ summary, isBranchView, branchCode, simActive, isC
         <StackedCratesSvg count={summary.count} />
       </div>
 
-      {/* ตัวเลขจำนวนลังวันนี้ + เวลาที่ลงลังสุดท้าย */}
+      {/* ตัวเลขจำนวนลังวันนี้ + เวลาลังล่าสุด */}
       <div style={{ display: 'flex', flexDirection: 'column', justifyContent: 'center', minWidth: 175 }}>
         <div style={{
           fontFamily: 'system-ui, sans-serif',
@@ -1887,7 +1887,7 @@ function DailyCrateVaultCard({ summary, isBranchView, branchCode, simActive, isC
             color: '#5c4527',
             whiteSpace: 'nowrap',
           }}>
-            <span>🕒 เวลาที่ลงลังสุดท้าย</span>
+            <span>🕒 ลังล่าสุด</span>
             <strong style={{
               fontFamily: '"JetBrains Mono", monospace',
               fontVariantNumeric: 'tabular-nums',
