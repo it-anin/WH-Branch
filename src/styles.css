@@ -439,6 +439,10 @@ button:active:not(:disabled):not(.no-press) {
   border: 1px solid var(--line);
 }
 
+.picklist-modal.has-items {
+  height: 88vh;
+}
+
 .picklist-header {
   display: flex;
   align-items: center;
@@ -547,7 +551,7 @@ button:active:not(:disabled):not(.no-press) {
   background: #ffffff;
 }
 
-.picklist-tbl tbody tr:last-child td {
+.picklist-tbl td.picklist-empty-cell {
   border-bottom: none;
 }
 

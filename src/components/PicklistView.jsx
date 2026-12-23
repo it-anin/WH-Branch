@@ -92,7 +92,12 @@ function PicklistViewInner({ catalog, boxes, itemsByBox, factorMap, onClose }) {
 
   return (
     <div className="picklist-modal-backdrop">
-      <div className="picklist-modal" role="dialog" aria-modal="true" aria-label="รายการ Picklist">
+      <div
+        className={`picklist-modal${catalog.length > 0 ? ' has-items' : ''}`}
+        role="dialog"
+        aria-modal="true"
+        aria-label="รายการ Picklist"
+      >
         <div className="picklist-header">
           <b style={{ fontSize: 16 }}>📋 รายการ Picklist</b>
           {catalog.length > 0 && (
@@ -227,61 +232,65 @@ function PicklistViewInner({ catalog, boxes, itemsByBox, factorMap, onClose }) {
               </table>
             </div>
 
-            {pageData.totalItems > 0 && (
-              <div className="picklist-pagination">
-                <div>
-                  แสดง <b>{pageData.rangeStart.toLocaleString()}–{pageData.rangeEnd.toLocaleString()}</b> จาก{' '}
-                  <b>{pageData.totalItems.toLocaleString()}</b> รายการ · หน้า {pageData.page.toLocaleString()} / {pageData.pageCount.toLocaleString()}
-                </div>
-                <div className="picklist-page-controls">
-                  <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
-                    <span>ต่อหน้า</span>
-                    <select
-                      className="picklist-page-size"
-                      value={pageSize}
-                      onChange={e => handlePageSizeChange(Number(e.target.value))}
-                      aria-label="จำนวนรายการต่อหน้า"
-                    >
-                      {PICKLIST_PAGE_SIZE_OPTIONS.map(size => (
-                        <option key={size} value={size}>{size}</option>
-                      ))}
-                    </select>
-                  </label>
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    disabled={pageData.page <= 1}
-                    onClick={() => goToPage(1)}
-                  >
-                    « หน้าแรก
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    disabled={pageData.page <= 1}
-                    onClick={() => goToPage(pageData.page - 1)}
-                  >
-                    ← ก่อนหน้า
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    disabled={pageData.page >= pageData.pageCount}
-                    onClick={() => goToPage(pageData.page + 1)}
-                  >
-                    ถัดไป →
-                  </button>
-                  <button
-                    type="button"
-                    className="btn sm ghost"
-                    disabled={pageData.page >= pageData.pageCount}
-                    onClick={() => goToPage(pageData.pageCount)}
-                  >
-                    หน้าสุดท้าย »
-                  </button>
-                </div>
+            <div className="picklist-pagination">
+              <div>
+                {pageData.totalItems > 0 ? (
+                  <>
+                    แสดง <b>{pageData.rangeStart.toLocaleString()}–{pageData.rangeEnd.toLocaleString()}</b> จาก{' '}
+                    <b>{pageData.totalItems.toLocaleString()}</b> รายการ · หน้า {pageData.page.toLocaleString()} / {pageData.pageCount.toLocaleString()}
+                  </>
+                ) : (
+                  <>แสดง <b>0</b> จาก <b>0</b> รายการ · หน้า 1 / 1</>
+                )}
               </div>
-            )}
+              <div className="picklist-page-controls">
+                <label style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <span>ต่อหน้า</span>
+                  <select
+                    className="picklist-page-size"
+                    value={pageSize}
+                    onChange={e => handlePageSizeChange(Number(e.target.value))}
+                    aria-label="จำนวนรายการต่อหน้า"
+                  >
+                    {PICKLIST_PAGE_SIZE_OPTIONS.map(size => (
+                      <option key={size} value={size}>{size}</option>
+                    ))}
+                  </select>
+                </label>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  disabled={pageData.page <= 1}
+                  onClick={() => goToPage(1)}
+                >
+                  « หน้าแรก
+                </button>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  disabled={pageData.page <= 1}
+                  onClick={() => goToPage(pageData.page - 1)}
+                >
+                  ← ก่อนหน้า
+                </button>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  disabled={pageData.page >= pageData.pageCount}
+                  onClick={() => goToPage(pageData.page + 1)}
+                >
+                  ถัดไป →
+                </button>
+                <button
+                  type="button"
+                  className="btn sm ghost"
+                  disabled={pageData.page >= pageData.pageCount}
+                  onClick={() => goToPage(pageData.pageCount)}
+                >
+                  หน้าสุดท้าย »
+                </button>
+              </div>
+            </div>
           </>
         )}
       </div>
