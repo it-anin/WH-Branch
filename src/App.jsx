@@ -44,6 +44,11 @@ import {
   shouldSubscribeToAgentSync,
   timestampToMs,
 } from './agentSyncHelpers.js';
+import {
+  fetchMasterLocations,
+  formatMasterLocationNotice,
+  refreshCatalogLocations,
+} from './masterLocationHelpers.js';
 
 import BoxList from './screens/BoxList.jsx';
 import PackScanC from './screens/PackScanC.jsx';
@@ -141,6 +146,8 @@ export default function App() {
   const [packer, setPacker] = useState(null);
   const [catalog, setCatalog] = useState([]);
   const [catalogImporting, setCatalogImporting] = useState(false);
+  const [locationRefreshing, setLocationRefreshing] = useState(false);
+  const catalogBusy = catalogImporting || locationRefreshing;
   const [catalogLoaded, setCatalogLoaded] = useState(false); // true หลังได้ Firestore snapshot ของ catalog ครั้งแรก — แยก "กำลังโหลด" จาก "catalog ว่างจริงๆ"
   const [itemsByBox, _setItemsByBox] = useState({});
   const [history, setHistory] = useState(() => {
@@ -1502,7 +1509,7 @@ export default function App() {
   }
 
   async function handleClearPicklist(kind) {
-    if (catalogImporting) return false;
+    if (catalogBusy) return false;
     if (!progressLoaded) {
       showToast('กำลังตรวจสอบลังที่แพ็คอยู่ กรุณารอสักครู่', 'warn');
       return false;
@@ -1548,6 +1555,81 @@ export default function App() {
       return false;
     } finally {
       setCatalogImporting(false);
+    }
+  }
+
+  async function handleRefreshLocations() {
+    if (catalogBusy) {
+      showToast('กำลังบันทึกหรืออัปเดต Picklist อยู่ กรุณารอสักครู่', 'warn');
+      return false;
+    }
+    if (!progressLoaded) {
+      showToast('กำลังตรวจสอบลังที่แพ็คอยู่ กรุณารอสักครู่', 'warn');
+      return false;
+    }
+    if (catalog.length === 0) {
+      showToast('ยังไม่มีรายการ Picklist ให้ปรับปรุง Location', 'warn');
+      return false;
+    }
+
+    const boxesWithProgress = boxes.filter(box =>
+      (box.status === 'open' || box.status === 'packing')
+      && (scanProgress[box.id] || []).some(item => (item.got ?? item.gotBase ?? 0) > 0),
+    );
+    if (boxesWithProgress.length > 0) {
+      showToast(`⚠ อัปเดต Location ไม่ได้ — มี ${boxesWithProgress.length} ลังกำลังแพ็ค กรุณาปิดหรือตรวจลังให้เรียบร้อยก่อน`, 'error');
+      return false;
+    }
+
+    setLocationRefreshing(true);
+    try {
+      const masterMap = await fetchMasterLocations(catalog.map(it => it.sku));
+      const refreshed = refreshCatalogLocations(catalog, masterMap);
+      const notice = formatMasterLocationNotice({
+        borrowed: refreshed.borrowed,
+        unresolved: refreshed.unresolved,
+        totalCount: catalog.length,
+        mode: 'refresh',
+        fallbackFromFile: false,
+      });
+
+      if (refreshed.changedCount === 0) {
+        showToast('🔄 Location ตรงกับ AninMasterLocation ล่าสุดแล้ว ✓', 'success');
+        if (notice) window.alert(notice);
+        return true;
+      }
+
+      const nextByPacker = computeCatalogByPacker(refreshed.items, zoneAssignments, PACKERS);
+      const metaPayload = catalogMeta ? { _meta: catalogMeta } : {};
+      const catalogBytes = approxDocBytes({ items: refreshed.items, ...metaPayload });
+      const byPackerBytes = approxDocBytes({ assignments: nextByPacker, ...metaPayload });
+      if (catalogBytes > CATALOG_DOC_LIMIT || byPackerBytes > CATALOG_DOC_LIMIT) {
+        showToast(`⚠ บันทึก Location ไม่ได้ — ข้อมูลใหญ่เกินลิมิตระบบ (~950KB)`, 'error');
+        return false;
+      }
+
+      const previousCatalog = catalog;
+      setCatalog(refreshed.items);
+      const batch = writeBatch(db);
+      batch.set(doc(db, 'config', 'catalog'), { items: refreshed.items, ...metaPayload });
+      batch.set(doc(db, 'config', 'catalogByPacker'), { assignments: nextByPacker, ...metaPayload });
+      try {
+        await batch.commit();
+      } catch (err) {
+        setCatalog(previousCatalog);
+        reportFirestoreError(err, { source: 'location-refresh', critical: true });
+        showToast('⚠ บันทึก Location ไม่สำเร็จ: ' + err.code, 'error');
+        return false;
+      }
+
+      showToast(`🔄 อัปเดต Location จาก AninMasterLocation แล้ว (เปลี่ยน ${refreshed.changedCount} รายการ) ✓`, 'success');
+      if (notice) window.alert(notice);
+      return true;
+    } catch (err) {
+      showToast(`⚠ อัปเดต Location ไม่ได้: ${err?.message || 'เชื่อมต่อ AninMasterLocation ไม่สำเร็จ'}`, 'error');
+      return false;
+    } finally {
+      setLocationRefreshing(false);
     }
   }
 
@@ -1669,19 +1751,19 @@ export default function App() {
               <span className="desc">— อัปโหลด Picklist และดึงข้อมูลรายงาน ERP จาก SQL ผ่าน Agent</span>
             </div>
             <div style={{ marginBottom: 12, display: 'flex', flexDirection: 'column', gap: 8 }}>
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8, flexWrap: 'wrap' }}>
                 <ImportCatalog
                   catalog={catalog}
                   meta={catalogMeta}
-                  locked={!progressLoaded}
-                  lockedHint="กำลังตรวจสอบลังที่แพ็คอยู่จาก Firestore"
+                  locked={!progressLoaded || locationRefreshing}
+                  lockedHint={locationRefreshing ? 'กำลังอัปเดต Location จาก AninMasterLocation' : 'กำลังตรวจสอบลังที่แพ็คอยู่จาก Firestore'}
                   onImport={(items, meta, opts) => {
                   if (!progressLoaded) {
                     showToast('กำลังตรวจสอบลังที่แพ็คอยู่ กรุณารอสักครู่', 'warn');
                     return false;
                   }
-                  if (catalogImporting) {
-                    showToast('กำลังบันทึก Picklist รอบก่อน กรุณารอให้เสร็จก่อน', 'warn');
+                  if (catalogBusy) {
+                    showToast('กำลังบันทึกหรืออัปเดต Picklist อยู่ กรุณารอให้เสร็จก่อน', 'warn');
                     return false;
                   }
                   const boxesWithProgress = boxes.filter(box =>
@@ -1753,19 +1835,27 @@ export default function App() {
                     })
                     .finally(() => setCatalogImporting(false));
                 }} />
-                <div style={{ display: 'flex', gap: 8 }}>
+                <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
                   <button className="btn sm" onClick={() => setShowPicklistView(true)}>
                     📋 ดูรายการ Picklist
                   </button>
                   <button
+                    className="btn sm"
+                    disabled={!progressLoaded || catalogBusy || catalog.length === 0}
+                    title="ดึงตำแหน่งล่าสุดจาก AninMasterLocation มาอัปเดต Picklist รอบปัจจุบัน (ไม่รีเซ็ตยอดที่แพ็คแล้ว)"
+                    onClick={handleRefreshLocations}
+                  >
+                    {locationRefreshing ? '⏳ กำลังอัปเดต Location…' : '🔄 อัปเดต Location'}
+                  </button>
+                  <button
                     className="btn sm ghost"
                     style={{ color: 'var(--red)', borderColor: 'var(--red)' }}
-                    disabled={catalogImporting || catalog.length === 0}
+                    disabled={catalogBusy || catalog.length === 0}
                     onClick={() => setShowClearPicklist(true)}
                   >
                     🧹 ล้าง Picklist
                   </button>
-                  <button className="btn sm" style={{ minWidth: 240 }} disabled={catalogImporting} onClick={() => setShowZoneAssign(true)}>
+                  <button className="btn sm" style={{ minWidth: 240 }} disabled={catalogBusy} onClick={() => setShowZoneAssign(true)}>
                     📍 กำหนดโซน
                   </button>
                 </div>
@@ -1781,31 +1871,31 @@ export default function App() {
                   r05105: Object.keys(costMap).length,
                   r14102: Object.keys(lotMap).length,
                 }}
-                disabled={catalogImporting}
-                disabledHint={catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : ''}
+                disabled={catalogBusy}
+                disabledHint={locationRefreshing ? 'กำลังอัปเดต Location กรุณารอ' : catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : ''}
                 fallbackChildren={(
                   <>
                     <ImportBarcodeMap
                       matchCount={Object.keys(barcodeMap).length}
                       meta={barcodeMapMeta}
                       onImport={handleBarcodeMapImport}
-                      locked={catalogImporting}
-                      lockedHint="กำลังบันทึก Picklist กรุณารอ"
+                      locked={catalogBusy}
+                      lockedHint={locationRefreshing ? 'กำลังอัปเดต Location กรุณารอ' : 'กำลังบันทึก Picklist กรุณารอ'}
                     />
                     <ImportCostMap
                       matchCount={Object.keys(costMap).length}
                       meta={costMapMeta}
                       onImport={handleCostMapImport}
-                      locked={catalogImporting}
-                      lockedHint="กำลังบันทึก Picklist กรุณารอ"
+                      locked={catalogBusy}
+                      lockedHint={locationRefreshing ? 'กำลังอัปเดต Location กรุณารอ' : 'กำลังบันทึก Picklist กรุณารอ'}
                     />
                     <ImportLotMap
                       matchCount={Object.keys(lotMap).length}
                       meta={lotMapMeta}
                       onImport={handleLotMapImport}
                       factorMap={factorMap}
-                      locked={!hasBarcodeMap || catalogImporting}
-                      lockedHint={catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : 'ต้องมีข้อมูล R05.106 (factorMap) ก่อนอัปโหลด LOT'}
+                      locked={!hasBarcodeMap || catalogBusy}
+                      lockedHint={locationRefreshing ? 'กำลังอัปเดต Location กรุณารอ' : catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : 'ต้องมีข้อมูล R05.106 (factorMap) ก่อนอัปโหลด LOT'}
                     />
                   </>
                 )}
@@ -1968,9 +2058,9 @@ export default function App() {
         <ClearPicklistDialog
           normalCount={catalog.filter(item => !isUrgentItem(item)).length}
           urgentCount={catalog.filter(isUrgentItem).length}
-          clearing={catalogImporting}
+          clearing={catalogBusy}
           onClear={handleClearPicklist}
-          onClose={() => { if (!catalogImporting) setShowClearPicklist(false); }}
+          onClose={() => { if (!catalogBusy) setShowClearPicklist(false); }}
         />
       )}
       <FirestoreStatusBanner alert={firestoreAlert} onDismiss={() => setFirestoreAlert(null)} />

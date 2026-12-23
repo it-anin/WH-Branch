@@ -20,6 +20,7 @@ export const DEFAULT_PACKER_CODES = Object.freeze([
 ]);
 
 export const NOLOC_ZONE = '__noloc';
+export const MISSING_LOC_ZONE = '__missing_loc';
 
 export const QR_VALIDATION = Object.freeze({
   VALID: 'valid',
@@ -453,8 +454,10 @@ export function isUrgentItem(item) {
 }
 
 export function zoneOf(location) {
-  const m = String(location || '').match(/^([A-Za-z]+)/);
-  return m ? m[1].toUpperCase() : NOLOC_ZONE;
+  const raw = String(location || '').trim();
+  if (!raw || raw.toUpperCase() === 'DELETE') return MISSING_LOC_ZONE;
+  const m = raw.match(/^([A-Za-z]+)/);
+  return m ? m[1].toUpperCase() : MISSING_LOC_ZONE;
 }
 
 export function zoneOfItem(item) {

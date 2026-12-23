@@ -188,8 +188,11 @@ test('Agent settledBoxIds, catalogByPacker, and barcode merge maintain exact par
   const catalog = [
     { sku: '100699', unit: 'กล่อง', qty: 2, location: 'A-01', barcode: '111', picklistRunId: 'N-1' },
     { sku: '500704', unit: 'ซอง', qty: 5, location: 'B-02', barcode: '', picklistRunId: 'U-1', urgent: true, branch: 'KKL' },
+    { sku: '700583', unit: 'กล่อง', qty: 1, location: '', barcode: '', picklistRunId: 'N-1' },
+    { sku: '700584', unit: 'กล่อง', qty: 1, location: 'DELETE', barcode: '', picklistRunId: 'N-1' },
+    { sku: '700585', unit: 'กล่อง', qty: 1, location: 'กล่อง', barcode: '', picklistRunId: 'N-1' },
   ];
-  const assignments = { 'EMP-01': ['A'], 'EMP-02': ['__noloc'] };
+  const assignments = { 'EMP-01': ['A'], 'EMP-02': ['__noloc'], 'EMP-03': ['__missing_loc'] };
   const packers = [
     { code: 'EMP-01' }, { code: 'EMP-02' }, { code: 'EMP-03' },
     { code: 'EMP-04' }, { code: 'EMP-05' }, { code: 'EMP-06' },
@@ -198,6 +201,8 @@ test('Agent settledBoxIds, catalogByPacker, and barcode merge maintain exact par
     agentComputeCatalogByPacker(catalog, assignments),
     webComputeCatalogByPacker(catalog, assignments, packers),
   );
+  assert.equal(webComputeCatalogByPacker(catalog, assignments, packers)['EMP-02'].length, 1);
+  assert.equal(webComputeCatalogByPacker(catalog, assignments, packers)['EMP-03'].length, 3);
 
   // Mid-day R05.106 sync merging barcodes into catalog MUST NOT alter catalogSig (prevents PackScanC remount on PDA)
   const sigBefore = catalogSig(catalog);

@@ -1,14 +1,18 @@
 import { useState } from 'react';
 // zoneOfItem = แหล่งเดียวของ logic โซน (ตรงกับ computeCatalogByPacker ใน App.jsx เสมอ)
-import { zoneOfItem, NOLOC_ZONE } from '../units.js';
+import { zoneOfItem, NOLOC_ZONE, MISSING_LOC_ZONE } from '../units.js';
 import {
   assignZoneExclusively,
   computeCatalogByPacker,
   normalizeExclusiveZoneAssignments,
 } from '../warehouseHelpers.js';
 
-// label ของโซนพิเศษ "ไม่มี location" (Picklist เบิกด่วน) — ตัวโซนจริงใช้ชื่อดิบ
-const zoneLabel = (z) => z === NOLOC_ZONE ? '📌 เบิกด่วน' : z;
+// label ของโซนพิเศษ: เบิกด่วน (NOLOC_ZONE) และโซนสำรองกรณีปกติไม่มีตำแหน่งทั้งไฟล์ (MISSING_LOC_ZONE)
+const zoneLabel = (z) => {
+  if (z === NOLOC_ZONE) return '📌 เบิกด่วน';
+  if (z === MISSING_LOC_ZONE) return '❓ ไม่มีตำแหน่ง';
+  return z;
+};
 
 export default function ZoneAssign({ catalog, packers, zoneAssignments, onSave, onClose }) {
   // โซนจริงจาก catalog + บังคับมีคอลัมน์ 📌เบิกด่วน ท้ายสุดเสมอ — tick ล่วงหน้าได้ก่อน Picklist เบิกด่วนจะมา
@@ -17,13 +21,15 @@ export default function ZoneAssign({ catalog, packers, zoneAssignments, onSave, 
   //   และเคยทำพนักงานได้รายการเบิก 0 (assignments เหลือแต่โซนที่ไม่มีของ) — ห้าม auto-prune ตอนบันทึก
   //   เพราะโซนจริงที่แค่วันนี้ไม่มีของ (COOL/S) อาจกลับมาพรุ่งนี้ ให้คนเห็นแล้วตัดสินใจแกะเอง
   const currentZones = new Set(catalog.map(zoneOfItem)); // โซนที่มีของจริงวันนี้ — นอกเซ็ตนี้ = โซนค้าง (หัวคอลัมน์สีเทา)
+  const allSeenZones = new Set([
+    ...currentZones,
+    ...packers.flatMap(p => zoneAssignments[p.code] || []),
+  ]);
   const zones = [
-    ...[...new Set([
-      ...currentZones,
-      ...packers.flatMap(p => zoneAssignments[p.code] || []),
-    ])]
-      .filter(z => z !== NOLOC_ZONE)
+    ...[...allSeenZones]
+      .filter(z => z !== NOLOC_ZONE && z !== MISSING_LOC_ZONE)
       .sort((a, b) => a.length !== b.length ? a.length - b.length : a.localeCompare(b)),
+    ...(allSeenZones.has(MISSING_LOC_ZONE) ? [MISSING_LOC_ZONE] : []),
     NOLOC_ZONE,
   ];
 
