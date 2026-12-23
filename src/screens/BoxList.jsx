@@ -6,15 +6,26 @@ import {
   filterTodayBoxes,
   problemTypeLabels,
   boxProblemTypeLabel,
+  resolveBoxBranchDisplay,
   selectHistoryReceiveProblems,
   selectProblemHistoryBoxes,
 } from '../warehouseHelpers.js';
 
 // ถังของลังที่ไม่มี box.branch (สาขารับไม่ได้) — lowercase ชนกับ code จริงไม่ได้ (extractBranch uppercase เสมอ)
 const NO_BRANCH = '__none';
+// ถังของลังเปิดว่างที่พนักงานถือ Picklist ปกติ+เบิกด่วนคนละสาขาพร้อมกัน (รอสแกนชิ้นแรก)
+const PENDING_BRANCH = '__pending';
+const boxFilterBucket = (b, info = null) => {
+  if (info) {
+    if (info.branch) return info.branch;
+    if (info.pendingScan) return PENDING_BRANCH;
+    return NO_BRANCH;
+  }
+  return String(b?.branch || '').trim().toUpperCase() || NO_BRANCH;
+};
 // ลังใบนี้อยู่ในตัวกรองสาขาที่เลือกไหม — ใช้ร่วมทั้งตารางวันนี้ + ประวัติ (logic เดียวกับ Outbound branchBoxes)
-const matchBranch = (b, branchFilter) =>
-  branchFilter === 'all' ? true : branchFilter === NO_BRANCH ? !b.branch : b.branch === branchFilter;
+const matchBranch = (b, branchFilter, info = null) =>
+  branchFilter === 'all' ? true : boxFilterBucket(b, info) === branchFilter;
 
 const statusLabel = {
   open:     { label: 'กำลังแพ็ค',       bg: '#ffd080', border: '#c88a10' },
@@ -29,8 +40,52 @@ function formatTime(ms) {
   return ms ? new Date(ms).toLocaleTimeString('th-TH', { hour: '2-digit', minute: '2-digit' }) : '—';
 }
 
+function BranchCell({ info }) {
+  if (info.branch) {
+    const fullName = branchLabel(info.branch);
+    const title = info.urgent ? `${fullName} · Picklist เบิกด่วน` : fullName;
+    return (
+      <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }} title={title}>
+        <span className="mono" style={{ fontSize: 13, fontWeight: 700, color: 'var(--ink)' }}>
+          {info.branch}
+        </span>
+        {info.urgent && (
+          <span
+            className="chip warn"
+            style={{ fontSize: 11, padding: '1px 7px', fontWeight: 700, whiteSpace: 'nowrap', lineHeight: 1.3 }}
+          >
+            📌 เบิกด่วน
+          </span>
+        )}
+      </div>
+    );
+  }
+  if (info.pendingScan) {
+    return (
+      <span
+        style={{ fontFamily: 'system-ui', fontSize: 12, color: 'var(--mute)', whiteSpace: 'nowrap' }}
+        title="พนักงานถือทั้งรอบปกติและเบิกด่วนคนละสาขา — ระบบจะระบุสาขาเมื่อสแกนสินค้าชิ้นแรก"
+      >
+        รอสแกน
+      </span>
+    );
+  }
+  return (
+    <span
+      className="chip"
+      style={{
+        fontSize: 11, padding: '1px 7px', whiteSpace: 'nowrap', lineHeight: 1.3,
+        background: '#fde8e8', borderColor: 'var(--red)', color: '#c0392b', fontWeight: 700,
+      }}
+      title="ลังนี้ไม่ระบุรหัสสาขา — สาขาจะไม่สามารถสแกนรับสินค้าได้"
+    >
+      ⚠ ไม่ระบุ
+    </span>
+  );
+}
+
 // onDelete: ส่งมาเฉพาะตารางลังวันนี้ (ลังจริงใน Firestore) — ประวัติย้อนหลังไม่ส่ง เพราะเป็น snapshot ลังที่ถูกลบไปแล้ว ลบซ้ำไม่ได้
-function BoxTable({ boxes, onOpen, onPrint, onDelete }) {
+function BoxTable({ boxes, getBranchInfo, onOpen, onPrint, onDelete }) {
   if (boxes.length === 0) return (
     <div style={{ padding: '20px 0', fontFamily: 'system-ui', color: 'var(--mute)', textAlign: 'center' }}>
       ไม่มีข้อมูลลัง
@@ -40,36 +95,40 @@ function BoxTable({ boxes, onOpen, onPrint, onDelete }) {
     <table className="tbl">
       <thead>
         <tr>
-          <th>Box ID</th><th>สถานะ</th><th>พนักงาน</th><th>SKU</th><th>ชิ้น</th>
+          <th>Box ID</th><th>สาขา</th><th>สถานะ</th><th>พนักงาน</th><th>SKU</th><th>ชิ้น</th>
           <th>เลขที่เอกสาร</th><th>เปิดลัง</th><th>ปิดลัง</th><th>อัปเดต</th>
           {onDelete && <th style={{ width: 44 }}></th>}
         </tr>
       </thead>
       <tbody>
-        {boxes.map((b) => (
-          <tr key={b.id}>
-            <td className="num-col">{b.id}</td>
-            <td><span className="chip" style={{ background: statusLabel[b.status]?.bg, borderColor: statusLabel[b.status]?.border }}>● {statusLabel[b.status]?.label || b.status}</span></td>
-            <td style={{ fontFamily: 'system-ui', fontSize: 14 }}>{b.packer?.name || '—'}</td>
-            <td>{b.skuCount}</td>
-            <td>{b.totalQty}</td>
-            <td className="num-col">{b.pos}</td>
-            <td className="mono" style={{ fontSize: 12, color: 'var(--mute)' }}>{formatTime(b.createdAt)}</td>
-            <td className="mono" style={{ fontSize: 12, color: 'var(--mute)' }}>{formatTime(b.closedAt)}</td>
-            <td style={{ color: 'var(--mute)' }}>{b.updated}</td>
-            {onDelete && (
-              <td>
-                <button
-                  className="btn sm ghost"
-                  style={{ color: b.status === 'received' ? 'var(--mute)' : 'var(--red, #c0392b)', padding: '2px 7px' }}
-                  disabled={b.status === 'received'}   // ลังที่สาขารับแล้วห้ามลบ (เสีย audit trail) — deleteBox() กันไว้อีกชั้น
-                  title={b.status === 'received' ? 'ลบไม่ได้ — สาขารับสินค้าแล้ว' : 'ลบลังนี้ (ของจะกลับไปรายการเบิก)'}
-                  onClick={() => onDelete(b.id)}
-                >🗑</button>
-              </td>
-            )}
-          </tr>
-        ))}
+        {boxes.map((b) => {
+          const branchInfo = getBranchInfo ? getBranchInfo(b) : resolveBoxBranchDisplay(b, { isHistory: true });
+          return (
+            <tr key={b.id}>
+              <td className="num-col">{b.id}</td>
+              <td><BranchCell info={branchInfo} /></td>
+              <td><span className="chip" style={{ background: statusLabel[b.status]?.bg, borderColor: statusLabel[b.status]?.border }}>● {statusLabel[b.status]?.label || b.status}</span></td>
+              <td style={{ fontFamily: 'system-ui', fontSize: 14 }}>{b.packer?.name || '—'}</td>
+              <td>{b.skuCount}</td>
+              <td>{b.totalQty}</td>
+              <td className="num-col">{b.pos}</td>
+              <td className="mono" style={{ fontSize: 12, color: 'var(--mute)' }}>{formatTime(b.createdAt)}</td>
+              <td className="mono" style={{ fontSize: 12, color: 'var(--mute)' }}>{formatTime(b.closedAt)}</td>
+              <td style={{ color: 'var(--mute)' }}>{b.updated}</td>
+              {onDelete && (
+                <td>
+                  <button
+                    className="btn sm ghost"
+                    style={{ color: b.status === 'received' ? 'var(--mute)' : 'var(--red, #c0392b)', padding: '2px 7px' }}
+                    disabled={b.status === 'received'}   // ลังที่สาขารับแล้วห้ามลบ (เสีย audit trail) — deleteBox() กันไว้อีกชั้น
+                    title={b.status === 'received' ? 'ลบไม่ได้ — สาขารับสินค้าแล้ว' : 'ลบลังนี้ (ของจะกลับไปรายการเบิก)'}
+                    onClick={() => onDelete(b.id)}
+                  >🗑</button>
+                </td>
+              )}
+            </tr>
+          );
+        })}
       </tbody>
     </table>
   );
@@ -119,7 +178,10 @@ function HistoryEntry({ entry, generateCSV, triggerDownload, onDelete }) {
       </div>
       {open && (
         <div style={{ padding: '0 0 8px' }}>
-          <BoxTable boxes={entry.boxes} />
+          <BoxTable
+            boxes={entry.boxes}
+            getBranchInfo={(b) => resolveBoxBranchDisplay(b, { isHistory: true })}
+          />
         </div>
       )}
     </div>
@@ -355,7 +417,7 @@ function ProblemHistoryIndexDialog({ boxes, loading, error, onClose, onRetry, on
   );
 }
 
-export default function BoxList({ boxes, itemsByBox, activeBoxId, setTab, setActiveBoxId, showToast, createNewBox, generateCSV, triggerDownload, history, deleteHistoryEntry, historyRetentionDays, clearBoxes, clearBlockers = { total: 0, groups: [] }, clearFirestore, deleteBox, loadReceiveProblems = async () => [] }) {
+export default function BoxList({ boxes, itemsByBox, catalog = [], catalogByPacker = {}, catalogMeta = null, scanProgress = {}, activeBoxId, setTab, setActiveBoxId, showToast, createNewBox, generateCSV, triggerDownload, history, deleteHistoryEntry, historyRetentionDays, clearBoxes, clearBlockers = { total: 0, groups: [] }, clearFirestore, deleteBox, loadReceiveProblems = async () => [] }) {
   const [confirmDeleteId, setConfirmDeleteId] = useState(null);
   const [search, setSearch] = useState('');
   const [historyBox, setHistoryBox] = useState(null);
@@ -370,14 +432,25 @@ export default function BoxList({ boxes, itemsByBox, activeBoxId, setTab, setAct
   const problemIndexLoadSeqRef = useRef(0);
   const deletingBox = confirmDeleteId ? boxes.find(b => b.id === confirmDeleteId) || null : null;
 
+  const branchDisplayContext = { itemsByBox, scanProgress, catalogByPacker, catalog, catalogMeta, isHistory: false };
+  const todayBranchInfoById = new Map(
+    boxes.map(b => [b.id, resolveBoxBranchDisplay(b, branchDisplayContext)]),
+  );
+  const getTodayBranchInfo = (b) => todayBranchInfoById.get(b.id) || resolveBoxBranchDisplay(b, branchDisplayContext);
+
   // ตัวกรองสาขา — scope ทั้งหน้า (ตารางวันนี้ + ชิปสรุป + Export + ประวัติ)
   // ไม่ persist: กันมุมมองสาขาเดียวค้างข้ามวันแล้วพนักงานแจ้ง "ลังหาย" (เหตุผลเดียวกับ Outbound)
-  const [branchFilter, setBranchFilter] = useState('all'); // all | box.branch | NO_BRANCH
-  // นับจาก data จริง — code ที่ไม่รู้จัก (เช่นชื่อไฟล์เพี้ยน) ต้องโผล่ด้วย
-  const branchCounts = boxes.reduce((m, b) => { const k = b.branch || NO_BRANCH; m[k] = (m[k] || 0) + 1; return m; }, {});
-  const branchOpts = Object.keys(branchCounts).filter(k => k !== NO_BRANCH).sort();
+  const [branchFilter, setBranchFilter] = useState('all'); // all | branch code | PENDING_BRANCH | NO_BRANCH
+  // นับจากข้อมูลสาขาจริง + ลังเปิดว่างที่อ้างอิงจาก Picklist ปัจจุบัน (ตรงกับคอลัมน์สาขาในตาราง)
+  const branchCounts = boxes.reduce((m, b) => {
+    const k = boxFilterBucket(b, getTodayBranchInfo(b));
+    m[k] = (m[k] || 0) + 1;
+    return m;
+  }, {});
+  const branchOpts = Object.keys(branchCounts).filter(k => k !== NO_BRANCH && k !== PENDING_BRANCH).sort();
+  const pendingScanN = branchCounts[PENDING_BRANCH] || 0;
   const untaggedN = branchCounts[NO_BRANCH] || 0;
-  const branchBoxes = boxes.filter(b => matchBranch(b, branchFilter));
+  const branchBoxes = boxes.filter(b => matchBranch(b, branchFilter, getTodayBranchInfo(b)));
   // Search มีผลเฉพาะตารางวันนี้หลังกรองสาขา; summary/export/history ยังใช้ branchBoxes ชุดเต็ม
   const todayBoxes = filterTodayBoxes(branchBoxes, itemsByBox, search);
   const problemHistoryBoxes = selectProblemHistoryBoxes(boxes, history, problemIndexProblems);
@@ -387,10 +460,14 @@ export default function BoxList({ boxes, itemsByBox, activeBoxId, setTab, setAct
   const clearLocked = clearBlockers.total > 0;
   const clearChecking = clearLocked && clearBlockers.groups.every(group => group.kind === 'checking');
 
-  // suffix ชื่อไฟล์ Export ตามสาขาที่กรอง: 'all' → ไม่เติม, สาขา → -SRC, ไม่ระบุ → -nobranch
-  const exportSuffix = branchFilter === 'all' ? '' : branchFilter === NO_BRANCH ? '-nobranch' : `-${branchFilter}`;
+  // suffix ชื่อไฟล์ Export ตามสาขาที่กรอง: 'all' → ไม่เติม, สาขา → -SRC, รอสแกน → -pending, ไม่ระบุ → -nobranch
+  const exportSuffix = branchFilter === 'all' ? ''
+    : branchFilter === NO_BRANCH ? '-nobranch'
+    : branchFilter === PENDING_BRANCH ? '-pending'
+    : `-${branchFilter}`;
   const exportLabel = branchFilter === 'all' ? '⇩ Export รายการลังทั้งหมด'
     : branchFilter === NO_BRANCH ? '⇩ Export ลังไม่ระบุสาขา'
+    : branchFilter === PENDING_BRANCH ? '⇩ Export ลังรอสแกน'
     : `⇩ Export สาขา ${branchFilter}`;
 
   function handleExport() {
@@ -498,6 +575,7 @@ export default function BoxList({ boxes, itemsByBox, activeBoxId, setTab, setAct
             {[
               { k: 'all', label: 'ทุกสาขา', n: boxes.length },
               ...branchOpts.map(c => ({ k: c, label: branchLabel(c), n: branchCounts[c] })),
+              ...(pendingScanN > 0 ? [{ k: PENDING_BRANCH, label: 'รอสแกน', n: pendingScanN, accentColor: 'var(--mute)' }] : []),
               // ถังลังไม่ระบุสาขา — โผล่ตลอดเมื่อมี (ลังพวกนี้สาขารับไม่ได้ ต้องเห็น)
               ...(untaggedN > 0 ? [{ k: NO_BRANCH, label: '⚠ ไม่ระบุสาขา', n: untaggedN, accentColor: 'var(--red)' }] : []),
             ].map(f => {
@@ -580,6 +658,7 @@ export default function BoxList({ boxes, itemsByBox, activeBoxId, setTab, setAct
         {/* today's box table — onDelete เฉพาะตารางนี้ (ลังจริง); ประวัติเป็น snapshot ลบไม่ได้ */}
         <BoxTable
           boxes={todayBoxes}
+          getBranchInfo={getTodayBranchInfo}
           onOpen={(id) => { setActiveBoxId(id); setTab('scan'); }}
           onPrint={(id) => { setActiveBoxId(id); setTab('closed'); }}
           onDelete={(id) => setConfirmDeleteId(id)}

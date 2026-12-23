@@ -1906,7 +1906,12 @@ export default function App() {
                 )}
               />
             </div>
-            <BoxList {...screenProps} />
+            <BoxList
+              {...screenProps}
+              catalogByPacker={catalogByPacker}
+              catalogMeta={catalogMeta}
+              scanProgress={scanProgress}
+            />
           </>
         )}
 

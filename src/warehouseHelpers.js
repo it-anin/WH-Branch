@@ -1,4 +1,4 @@
-import { lookupFactor, picklistRunKey, zoneOfItem } from './units.js';
+import { isUrgentItem, lookupFactor, picklistRunKey, resolvePackedBoxBranch, zoneOfItem } from './units.js';
 
 export const HISTORY_RETENTION_DAYS = 30;
 
@@ -1095,4 +1095,181 @@ export function buildClearBlockedMessage(summary, maxIds = 3) {
   const shown = ids.slice(0, maxIds).join(', ');
   const more = ids.length > maxIds ? ` และอีก ${ids.length - maxIds} ลัง` : '';
   return `⚠ ล้างไม่ได้ — ยังมี ${summary.total} ลังที่ยังไม่จบขั้นตอน (${shown}${more}) · ให้สาขารับให้ครบก่อน`;
+}
+
+const normalizeBranchCode = (value) => cleanText(value).toUpperCase() || null;
+
+const isUrgentPicklistRunId = (runId) => cleanText(runId).toUpperCase().startsWith('U-');
+
+function boxPicklistRunIdList(box) {
+  if (Array.isArray(box?.picklistRunIds) && box.picklistRunIds.length > 0) {
+    return [...new Set(box.picklistRunIds.map(cleanText).filter(Boolean))];
+  }
+  const single = cleanText(box?.picklistRunId);
+  return single ? [single] : [];
+}
+
+/**
+ * คำนวณสาขาและสถานะเบิกด่วนสำหรับแสดงในคอลัมน์ "สาขา" ของ BoxList (ทั้งลังวันนี้และประวัติย้อนหลัง)
+ * - ฝั่งแสดงผลอย่างเดียว ไม่แก้ข้อมูลใน Firestore และไม่แตะ Flow หลัก
+ * - ลังที่มี box.branch แล้วใช้ค่าจริงเสมอ (ครอบทั้ง Picklist ปกติและเบิกด่วน)
+ * - ลังกำลังแพ็คที่เพิ่งกดเปิดบน Android (ยังไม่สแกนชิ้นแรก → box.branch ยังว่าง) อ้างอิงจาก Picklist ที่พนักงานถืออยู่:
+ *   • ถือสาขาเดียว (ปกติหรือเบิกด่วน) → แสดงรหัสสาขานั้นทันที
+ *   • ถือทั้งปกติและเบิกด่วนคนละสาขาพร้อมกัน → pendingScan = true ("รอสแกน")
+ *   • ไฟล์ Picklist ไม่มีรหัสสาขา หรือลังเก่า/ปิดแล้วที่ไม่มี branch → missing = true ("⚠ ไม่ระบุ")
+ */
+export function resolveBoxBranchDisplay(box, {
+  itemsByBox = {},
+  scanProgress = {},
+  catalogByPacker = {},
+  catalog = [],
+  catalogMeta = null,
+  isHistory = false,
+} = {}) {
+  const storedBranch = normalizeBranchCode(box?.branch);
+  const isActiveOpen = !isHistory && (box?.status === 'open' || box?.status === 'packing');
+  const runIds = boxPicklistRunIdList(box);
+
+  const normalMetaRunId = cleanText(catalogMeta?.picklistRunId);
+  const urgentMetaRunId = cleanText(catalogMeta?.urgent?.picklistRunId);
+  const normalMetaBranch = normalizeBranchCode(catalogMeta?.branch);
+  const urgentMetaBranch = normalizeBranchCode(catalogMeta?.urgent?.branch);
+
+  const packerCode = cleanText(box?.packer?.code);
+  const hasPackerCatalog = Boolean(
+    packerCode && Object.prototype.hasOwnProperty.call(catalogByPacker || {}, packerCode),
+  );
+  const packCatalog = hasPackerCatalog
+    ? (catalogByPacker[packerCode] || [])
+    : (!packerCode ? (catalog || []) : []);
+
+  let branch = storedBranch;
+  let inferred = false;
+  let pendingScan = false;
+
+  if (!branch && isActiveOpen) {
+    if (runIds.length === 1) {
+      const onlyRunId = runIds[0];
+      if (urgentMetaRunId && onlyRunId === urgentMetaRunId) {
+        if (urgentMetaBranch) {
+          branch = urgentMetaBranch;
+          inferred = true;
+        }
+      } else if (normalMetaRunId && onlyRunId === normalMetaRunId) {
+        if (normalMetaBranch) {
+          branch = normalMetaBranch;
+          inferred = true;
+        }
+      } else {
+        const matchingItems = packCatalog.filter(item => cleanText(item?.picklistRunId) === onlyRunId);
+        if (matchingItems.length > 0) {
+          const resolved = resolvePackedBoxBranch(matchingItems, normalMetaBranch);
+          if (resolved.branch) {
+            branch = resolved.branch;
+            inferred = true;
+          } else if (resolved.mixed || resolved.branches.length > 0) {
+            pendingScan = true;
+          }
+        }
+      }
+    } else if (runIds.length > 1) {
+      const matchingItems = packCatalog.filter(item => runIds.includes(cleanText(item?.picklistRunId)));
+      if (matchingItems.length > 0) {
+        const resolved = resolvePackedBoxBranch(matchingItems, normalMetaBranch);
+        if (resolved.branch) {
+          branch = resolved.branch;
+          inferred = true;
+        } else if (resolved.mixed || resolved.branches.length > 0) {
+          pendingScan = true;
+        }
+      } else {
+        const branchesFromMeta = [];
+        let hasMissingBranch = false;
+        let matchedAny = false;
+        if (normalMetaRunId && runIds.includes(normalMetaRunId)) {
+          matchedAny = true;
+          if (normalMetaBranch) branchesFromMeta.push(normalMetaBranch);
+          else hasMissingBranch = true;
+        }
+        if (urgentMetaRunId && runIds.includes(urgentMetaRunId)) {
+          matchedAny = true;
+          if (urgentMetaBranch) branchesFromMeta.push(urgentMetaBranch);
+          else hasMissingBranch = true;
+        }
+        const uniqueMetaBranches = [...new Set(branchesFromMeta)];
+        if (matchedAny) {
+          if (uniqueMetaBranches.length === 1 && !hasMissingBranch) {
+            branch = uniqueMetaBranches[0];
+            inferred = true;
+          } else if (uniqueMetaBranches.length > 1 || (uniqueMetaBranches.length === 1 && hasMissingBranch)) {
+            pendingScan = true;
+          }
+        }
+      }
+    } else if (packCatalog.length > 0) {
+      const resolved = resolvePackedBoxBranch(packCatalog, normalMetaBranch);
+      if (resolved.branch) {
+        branch = resolved.branch;
+        inferred = true;
+      } else if (resolved.mixed || resolved.branches.length > 0) {
+        pendingScan = true;
+      }
+    } else {
+      const hasNormalPicklist = Boolean(
+        normalMetaBranch || normalMetaRunId || catalogMeta?.fileDate || catalogMeta?.fileName,
+      );
+      const hasUrgentPicklist = Boolean(
+        urgentMetaBranch || urgentMetaRunId || catalogMeta?.urgent?.fileDate || catalogMeta?.urgent?.fileName,
+      );
+      const metaBranches = [...new Set([normalMetaBranch, urgentMetaBranch].filter(Boolean))];
+      const normalMissing = hasNormalPicklist && !normalMetaBranch;
+      const urgentMissing = hasUrgentPicklist && !urgentMetaBranch;
+      if (metaBranches.length === 1 && !normalMissing && !urgentMissing) {
+        branch = metaBranches[0];
+        inferred = true;
+      } else if (metaBranches.length > 1 || (metaBranches.length === 1 && (normalMissing || urgentMissing))) {
+        pendingScan = true;
+      }
+    }
+  }
+
+  const packedItems = !isHistory ? (itemsByBox?.[box?.id] || []) : [];
+  const scannedItems = isActiveOpen
+    ? (scanProgress?.[box?.id] || []).filter(item => numberOrZero(item?.got ?? item?.gotBase) > 0)
+    : [];
+
+  let urgent = false;
+  if (packedItems.length > 0) {
+    urgent = packedItems.some(item => isUrgentItem(item) || isUrgentPicklistRunId(item?.picklistRunId));
+  } else if (isActiveOpen && scannedItems.length > 0 && scannedItems.some(item => cleanText(item?.picklistRunId))) {
+    urgent = scannedItems.some(item => isUrgentPicklistRunId(item?.picklistRunId));
+  } else if (runIds.length > 0) {
+    if (!isActiveOpen) {
+      urgent = runIds.some(isUrgentPicklistRunId);
+    } else if (runIds.every(isUrgentPicklistRunId)) {
+      urgent = true;
+    } else if (
+      storedBranch
+      && runIds.some(isUrgentPicklistRunId)
+      && urgentMetaBranch
+      && storedBranch === urgentMetaBranch
+      && storedBranch !== normalMetaBranch
+    ) {
+      urgent = true;
+    }
+  } else if (isActiveOpen) {
+    if (packCatalog.length > 0) {
+      urgent = packCatalog.every(isUrgentItem);
+    } else if (!normalMetaBranch && !normalMetaRunId && !catalogMeta?.fileDate && urgentMetaBranch) {
+      urgent = true;
+    }
+  }
+
+  return {
+    branch,
+    urgent,
+    pendingScan,
+    missing: !branch && !pendingScan,
+    inferred,
+  };
 }
