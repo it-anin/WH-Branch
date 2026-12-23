@@ -69,7 +69,7 @@ import ImportCostMap from './components/ImportCostMap.jsx';
 import ImportLotMap from './components/ImportLotMap.jsx';
 import AgentSyncPanel from './components/AgentSyncPanel.jsx';
 import ZoneAssign from './components/ZoneAssign.jsx';
-import PicklistView from './components/PicklistView.jsx';
+import { PicklistViewTrigger } from './components/PicklistView.jsx';
 import ClearPicklistDialog from './components/ClearPicklistDialog.jsx';
 
 const TABS = [
@@ -1000,7 +1000,6 @@ export default function App() {
     return unsubscribe;
   }, [progressListenerEnabled, reportFirestoreError]);
   const [showZoneAssign, setShowZoneAssign] = useState(false);
-  const [showPicklistView, setShowPicklistView] = useState(false); // popup 📋 ดูรายการ Picklist (desktop, tab list)
   const [showClearPicklist, setShowClearPicklist] = useState(false);
 
   // ดัชนีสินค้า R14.102 สำหรับพิมพ์ QR ใช้เฉพาะหน้า QR ของ Desktop Warehouse
@@ -1137,7 +1136,10 @@ export default function App() {
   // เช็คจาก "มีข้อมูลจริงหรือยัง" ไม่ใช่ _meta เพราะข้อมูลเก่าที่ import ไว้ก่อนจะมี _meta อาจมีข้อมูลครบแต่ meta ว่าง
   // เหตุผลเชิงข้อมูลสำหรับโหมดอัปโหลดไฟล์สำรอง: ImportLotMap ต้องมี factorMap จาก R05.106 ก่อนเสมอ
   // ไม่งั้น qty ทุกแถวจะได้ factor=1 แบบเงียบ ๆ (ดู skill wms-import)
-  const hasBarcodeMap = Object.keys(barcodeMap).length > 0;
+  const barcodeMapCount = useMemo(() => Object.keys(barcodeMap).length, [barcodeMap]);
+  const costMapCount = useMemo(() => Object.keys(costMap).length, [costMap]);
+  const lotMapCount = useMemo(() => Object.keys(lotMap).length, [lotMap]);
+  const hasBarcodeMap = barcodeMapCount > 0;
 
   // debug helper — พิมพ์ใน console: __wh.sku('708422') | __wh.info()
   useEffect(() => {
@@ -1836,9 +1838,12 @@ export default function App() {
                     .finally(() => setCatalogImporting(false));
                 }} />
                 <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                  <button className="btn sm" onClick={() => setShowPicklistView(true)}>
-                    📋 ดูรายการ Picklist
-                  </button>
+                  <PicklistViewTrigger
+                    catalog={catalog}
+                    boxes={boxes}
+                    itemsByBox={itemsByBox}
+                    factorMap={factorMap}
+                  />
                   <button
                     className="btn sm"
                     disabled={!progressLoaded || catalogBusy || catalog.length === 0}
@@ -1867,30 +1872,30 @@ export default function App() {
                 onRequestSync={handleRequestAgentSync}
                 metas={{ r05106: barcodeMapMeta, r05105: costMapMeta, r14102: lotMapMeta }}
                 counts={{
-                  r05106: Object.keys(barcodeMap).length,
-                  r05105: Object.keys(costMap).length,
-                  r14102: Object.keys(lotMap).length,
+                  r05106: barcodeMapCount,
+                  r05105: costMapCount,
+                  r14102: lotMapCount,
                 }}
                 disabled={catalogBusy}
                 disabledHint={locationRefreshing ? 'กำลังอัปเดต Location กรุณารอ' : catalogImporting ? 'กำลังบันทึก Picklist กรุณารอ' : ''}
                 fallbackChildren={(
                   <>
                     <ImportBarcodeMap
-                      matchCount={Object.keys(barcodeMap).length}
+                      matchCount={barcodeMapCount}
                       meta={barcodeMapMeta}
                       onImport={handleBarcodeMapImport}
                       locked={catalogBusy}
                       lockedHint={locationRefreshing ? 'กำลังอัปเดต Location กรุณารอ' : 'กำลังบันทึก Picklist กรุณารอ'}
                     />
                     <ImportCostMap
-                      matchCount={Object.keys(costMap).length}
+                      matchCount={costMapCount}
                       meta={costMapMeta}
                       onImport={handleCostMapImport}
                       locked={catalogBusy}
                       lockedHint={locationRefreshing ? 'กำลังอัปเดต Location กรุณารอ' : 'กำลังบันทึก Picklist กรุณารอ'}
                     />
                     <ImportLotMap
-                      matchCount={Object.keys(lotMap).length}
+                      matchCount={lotMapCount}
                       meta={lotMapMeta}
                       onImport={handleLotMapImport}
                       factorMap={factorMap}
@@ -2043,15 +2048,6 @@ export default function App() {
           zoneAssignments={zoneAssignments}
           onSave={handleZoneAssign}
           onClose={() => setShowZoneAssign(false)}
-        />
-      )}
-      {showPicklistView && (
-        <PicklistView
-          catalog={catalog}
-          boxes={boxes}
-          itemsByBox={itemsByBox}
-          factorMap={factorMap}
-          onClose={() => setShowPicklistView(false)}
         />
       )}
       {showClearPicklist && (
