@@ -49,7 +49,7 @@ export const PACKER_AVATARS = {
     packSrc: '/characters/chibi/pack/emp-01.png',
     color: '#e8692b',
     accentSoft: '#fde8da',
-    title: 'นักปรุงยาอำพัน',
+    title: 'เนเน่',
   },
   'EMP-02': {
     src: '/characters/chibi/emp-02.png',
@@ -58,7 +58,7 @@ export const PACKER_AVATARS = {
     packSrc: '/characters/chibi/pack/emp-02.png',
     color: '#2b6ce8',
     accentSoft: '#e0ebfd',
-    title: 'นักจดคัมภีร์',
+    title: 'โบจัง',
   },
   'EMP-03': {
     src: '/characters/chibi/emp-03.png',
@@ -67,7 +67,7 @@ export const PACKER_AVATARS = {
     packSrc: '/characters/chibi/pack/emp-03.png',
     color: '#4f8a3e',
     accentSoft: '#e2f1dd',
-    title: 'นักสมุนไพร',
+    title: 'คาซาม่า',
   },
   'EMP-04': {
     src: '/characters/chibi/emp-04.png',
@@ -76,7 +76,7 @@ export const PACKER_AVATARS = {
     packSrc: '/characters/chibi/pack/emp-04.png',
     color: '#c94a6a',
     accentSoft: '#fae2e8',
-    title: 'ผู้ดูแลหีบสินค้า',
+    title: 'ชินจัง',
   },
   'EMP-05': {
     src: '/characters/chibi/emp-05.png',
@@ -86,7 +86,7 @@ export const PACKER_AVATARS = {
     deskSrc: '/characters/chibi/desk/emp-05.png',
     color: '#7c52c7',
     accentSoft: '#ece4fa',
-    title: 'จอมเวทสแกน',
+    title: 'มาซาโอะ',
   },
   'EMP-06': {
     src: '/characters/chibi/emp-06.png',
@@ -95,7 +95,7 @@ export const PACKER_AVATARS = {
     packSrc: '/characters/chibi/pack/emp-06.png',
     color: '#1b8a99',
     accentSoft: '#dcf1f4',
-    title: 'นักสำรวจความเย็น',
+    title: 'ฮิมาวาริ',
   },
 };
 
@@ -106,8 +106,8 @@ export const CHIBI_SPRITE_METRICS = {
   footPadRatio: 10 / 256,
   topPadRatio: 15 / 256,
   sleepTopPadRatio: 45 / 256,
-  deskTopPadRatio: 20 / 256,
-  deskHeadOffsetXRatio: -32 / 256, // กึ่งกลางหมวกของกิฟบนภาพโต๊ะคอม (เอียงซ้ายจากศูนย์กลางโต๊ะ)
+  deskTopPadRatio: 45 / 256,
+  deskHeadOffsetXRatio: -30 / 256, // กึ่งกลางศีรษะของกิฟ (มาซาโอะ) บนภาพโต๊ะคอม (เอียงซ้ายจากศูนย์กลางโต๊ะ)
 };
 
 /**
