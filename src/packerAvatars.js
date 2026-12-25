@@ -150,8 +150,8 @@ export const SLEEP_IDLE_MS = 180_000;
 // ระยะเวลาท่าเก็บของใส่กระเป๋าสะพาย 4 เฟรม (F0 ถือกล่อง → F1 เปิดกระเป๋า → F2 หย่อนเก็บ → F3 ปิดกระเป๋ายิ้ม)
 export const PACK_ANIM_DURATION_MS = 560;
 
-// จังหวะสลับเฟรมพิมพ์งานหน้าคอมพิวเตอร์ของหัวหน้า (ms/เฟรม · 2 เฟรม: มือจับเมาส์+พิมพ์ ↔ พิมพ์สองมือยิ้ม)
-export const DESK_TYPING_INTERVAL_MS = 420;
+// จังหวะสลับเฟรมพิมพ์งานหน้าคอมพิวเตอร์ของหัวหน้า (ms/เฟรม · 8 เฟรม: มาซาโอะเครียดเหงื่อตกลนกดคีย์บอร์ดรัวๆ ~11 FPS)
+export const DESK_TYPING_INTERVAL_MS = 90;
 
 // 4-beat fallback sequence for 3-frame puppet sheets: STRIDE A → IDLE → STRIDE B → IDLE
 export const WALK_FRAME_SEQUENCE = [1, 0, 2, 0];

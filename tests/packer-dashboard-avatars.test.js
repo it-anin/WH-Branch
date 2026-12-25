@@ -472,7 +472,7 @@ test('resolveDashboardBranchBanner resolves normal, mixed urgent, urgent-only, 1
   assert.equal(unlabeled.branchName, 'ไม่ระบุรหัสสาขา');
 });
 
-test('Gift (EMP-05) computer desk sprite sheet (512x256) and empty desk prop (256x256) are valid RGBA PNGs', () => {
+test('Gift (EMP-05) computer desk sprite sheet (2048x256, 8 frames) and empty desk prop (256x256) are valid RGBA PNGs', () => {
   const PNG_SIG = Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]);
   assert.equal(DESK_WORKER_CODE, 'EMP-05');
   assert.equal(ALL_CHIBI_DESK_SRCS.length, 2);
@@ -487,7 +487,7 @@ test('Gift (EMP-05) computer desk sprite sheet (512x256) and empty desk prop (25
   assert.ok(fs.existsSync(giftDeskPath), `Missing Gift desk sheet: ${giftDeskPath}`);
   const giftBuf = fs.readFileSync(giftDeskPath);
   assert.ok(giftBuf.subarray(0, 8).equals(PNG_SIG));
-  assert.equal(giftBuf.readUInt32BE(16), 512, 'emp-05 desk sheet width should be 512 (2 typing frames)');
+  assert.equal(giftBuf.readUInt32BE(16), 2048, 'emp-05 desk sheet width should be 2048 (8 typing frames)');
   assert.equal(giftBuf.readUInt32BE(20), 256, 'emp-05 desk sheet height should be 256');
   assert.equal(giftBuf[25], 6, 'emp-05 desk sheet must be RGBA');
 
@@ -528,11 +528,15 @@ test('isPackerAtDesk keeps Gift at computer by default, walks only during active
   assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: true, need: 10, targetZone: 'D', lastActive: t0, now: t0 + SLEEP_IDLE_MS * 2 }), false);
   assert.equal(isPackerAtDesk({ hasDesk: true, hasCatalog: true, simActive: false, walking: false, done: true, need: 10, targetZone: null, lastActive: t0, now: t0 }), true);
 
-  // Typing frame alternates smoothly between 0 and 1
+  // Typing frame alternates smoothly for default 2-frame and rapid 8-frame desk sheets
   assert.equal(selectDeskTypingFrame(0), 0);
   assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS - 1), 0);
   assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS), 1);
   assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS * 2), 0);
+  for (let f = 0; f < 8; f++) {
+    assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS * f, { cols: 8 }), f);
+  }
+  assert.equal(selectDeskTypingFrame(DESK_TYPING_INTERVAL_MS * 8, { cols: 8 }), 0);
 
   // Desk rect uses deskTopPadRatio
   const deskRect = computeChibiSpriteRect(320, 273, CHIBI_SPRITE_METRICS.deskDrawSize, CHIBI_SPRITE_METRICS, { atDesk: true });
